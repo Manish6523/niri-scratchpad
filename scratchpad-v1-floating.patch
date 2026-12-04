@@ -1,0 +1,995 @@
+diff --git a/niri-config/src/binds.rs b/niri-config/src/binds.rs
+index 0be7596f..273f1cc0 100644
+--- a/niri-config/src/binds.rs
++++ b/niri-config/src/binds.rs
+@@ -340,6 +340,10 @@ pub enum Action {
+     MoveWindowToTiling,
+     #[knuffel(skip)]
+     MoveWindowToTilingById(u64),
++    MoveWindowToScratchpad,
++    #[knuffel(skip)]
++    MoveWindowToScratchpadById(u64),
++    ToggleScratchpad,
+     FocusFloating,
+     FocusTiling,
+     SwitchFocusBetweenFloatingAndTiling,
+@@ -673,6 +677,11 @@ impl From<niri_ipc::Action> for Action {
+             niri_ipc::Action::MoveWindowToTiling { id: Some(id) } => {
+                 Self::MoveWindowToTilingById(id)
+             }
++            niri_ipc::Action::MoveWindowToScratchpad { id: None } => Self::MoveWindowToScratchpad,
++            niri_ipc::Action::MoveWindowToScratchpad { id: Some(id) } => {
++                Self::MoveWindowToScratchpadById(id)
++            }
++            niri_ipc::Action::ToggleScratchpad {} => Self::ToggleScratchpad,
+             niri_ipc::Action::FocusFloating {} => Self::FocusFloating,
+             niri_ipc::Action::FocusTiling {} => Self::FocusTiling,
+             niri_ipc::Action::SwitchFocusBetweenFloatingAndTiling {} => {
+diff --git a/niri-ipc/src/lib.rs b/niri-ipc/src/lib.rs
+index 0aa3cb4f..0bee5f89 100644
+--- a/niri-ipc/src/lib.rs
++++ b/niri-ipc/src/lib.rs
+@@ -831,6 +831,19 @@ pub enum Action {
+         #[cfg_attr(feature = "clap", arg(long))]
+         id: Option<u64>,
+     },
++    /// Hide the focused window in the hidden scratchpad.
++    ///
++    /// Hidden windows are not on any workspace: they do not show up in workspace lists, the
++    /// overview, or when switching workspaces.
++    MoveWindowToScratchpad {
++        /// Id of the window to hide.
++        ///
++        /// If `None`, uses the focused window.
++        #[cfg_attr(feature = "clap", arg(long))]
++        id: Option<u64>,
++    },
++    /// Show all hidden scratchpad windows floating on the focused workspace, or hide them again.
++    ToggleScratchpad {},
+     /// Switches focus to the floating layout.
+     FocusFloating {},
+     /// Switches focus to the tiling layout.
+diff --git a/src/input/mod.rs b/src/input/mod.rs
+index f1ad4932..8fc16171 100644
+--- a/src/input/mod.rs
++++ b/src/input/mod.rs
+@@ -2149,6 +2149,25 @@ impl State {
+                     self.niri.queue_redraw_all();
+                 }
+             }
++            Action::MoveWindowToScratchpad => {
++                self.niri.layout.move_window_to_scratchpad(None);
++                // FIXME: granular
++                self.niri.queue_redraw_all();
++            }
++            Action::MoveWindowToScratchpadById(id) => {
++                let window = self.niri.layout.windows().find(|(_, m)| m.id().get() == id);
++                let window = window.map(|(_, m)| m.window.clone());
++                if let Some(window) = window {
++                    self.niri.layout.move_window_to_scratchpad(Some(&window));
++                    // FIXME: granular
++                    self.niri.queue_redraw_all();
++                }
++            }
++            Action::ToggleScratchpad => {
++                self.niri.layout.toggle_scratchpad();
++                // FIXME: granular
++                self.niri.queue_redraw_all();
++            }
+             Action::FocusFloating => {
+                 self.niri.layout.focus_floating();
+                 self.maybe_warp_cursor_to_focus();
+diff --git a/src/layout/mod.rs b/src/layout/mod.rs
+index 5c4dd639..6034bc71 100644
+--- a/src/layout/mod.rs
++++ b/src/layout/mod.rs
+@@ -366,6 +366,27 @@ pub struct Layout<W: LayoutElement> {
+     overview_progress: Option<OverviewProgress>,
+     /// Configurable properties of the layout.
+     options: Rc<Options>,
++    /// Hidden scratchpad windows.
++    ///
++    /// They are not part of any workspace, so nothing that walks monitors and workspaces
++    /// (rendering, navigation, the overview, IPC workspace lists) ever sees them.
++    scratchpad: Vec<ScratchpadTile<W>>,
++    /// Scratchpad windows that are currently shown on a workspace.
++    scratchpad_shown: Vec<W::Id>,
++}
++
++/// A window hidden in the scratchpad.
++#[derive(Debug)]
++struct ScratchpadTile<W: LayoutElement> {
++    tile: Tile<W>,
++    /// Width of the column the tile was in.
++    width: ColumnWidth,
++    /// Whether the column the tile was in was full-width.
++    is_full_width: bool,
++    /// Output the window was hidden from, used for size and scale updates.
++    output: Option<Output>,
++    /// Whether to centre the window when it is shown (it was tiled before it was hidden).
++    center_on_show: bool,
+ }
+ 
+ #[derive(Debug)]
+@@ -704,6 +725,8 @@ impl<W: LayoutElement> Layout<W> {
+             overview_open: false,
+             overview_progress: None,
+             options: Rc::new(options),
++            scratchpad: Vec::new(),
++            scratchpad_shown: Vec::new(),
+         }
+     }
+ 
+@@ -729,6 +752,8 @@ impl<W: LayoutElement> Layout<W> {
+             overview_open: false,
+             overview_progress: None,
+             options: opts,
++            scratchpad: Vec::new(),
++            scratchpad_shown: Vec::new(),
+         }
+     }
+ 
+@@ -841,6 +866,12 @@ impl<W: LayoutElement> Layout<W> {
+     }
+ 
+     pub fn remove_output(&mut self, output: &Output) {
++        for entry in &mut self.scratchpad {
++            if entry.output.as_ref() == Some(output) {
++                entry.output = None;
++            }
++        }
++
+         self.monitor_set = match mem::take(&mut self.monitor_set) {
+             MonitorSet::Normal {
+                 mut monitors,
+@@ -1149,6 +1180,17 @@ impl<W: LayoutElement> Layout<W> {
+             }
+         }
+ 
++        self.scratchpad_shown.retain(|id| id != window);
++        if let Some(idx) = self.scratchpad_index(window) {
++            let entry = self.scratchpad.remove(idx);
++            return Some(RemovedTile {
++                tile: entry.tile,
++                width: entry.width,
++                is_full_width: entry.is_full_width,
++                is_floating: true,
++            });
++        }
++
+         match &mut self.monitor_set {
+             MonitorSet::Normal { monitors, .. } => {
+                 for mon in monitors {
+@@ -1227,6 +1269,15 @@ impl<W: LayoutElement> Layout<W> {
+             }
+         }
+ 
++        if let Some(idx) = self.scratchpad_index(window) {
++            let tile = &mut self.scratchpad[idx].tile;
++            if let Some(serial) = serial {
++                tile.window_mut().on_commit(serial);
++            }
++            tile.update_window();
++            return;
++        }
++
+         match &mut self.monitor_set {
+             MonitorSet::Normal { monitors, .. } => {
+                 for mon in monitors {
+@@ -1369,6 +1420,15 @@ impl<W: LayoutElement> Layout<W> {
+             }
+         }
+ 
++        // Hidden scratchpad windows are not on any output.
++        if let Some(entry) = self
++            .scratchpad
++            .iter()
++            .find(|e| e.tile.window().is_wl_surface(wl_surface))
++        {
++            return Some((entry.tile.window(), None));
++        }
++
+         match &self.monitor_set {
+             MonitorSet::Normal { monitors, .. } => {
+                 for mon in monitors {
+@@ -1401,6 +1461,14 @@ impl<W: LayoutElement> Layout<W> {
+             }
+         }
+ 
++        if let Some(entry) = self
++            .scratchpad
++            .iter_mut()
++            .find(|e| e.tile.window().is_wl_surface(wl_surface))
++        {
++            return Some((entry.tile.window_mut(), None));
++        }
++
+         match &mut self.monitor_set {
+             MonitorSet::Normal { monitors, .. } => {
+                 for mon in monitors {
+@@ -1442,6 +1510,11 @@ impl<W: LayoutElement> Layout<W> {
+             }
+         }
+ 
++        if let Some(idx) = self.scratchpad_index(window) {
++            // Hidden windows are not rendered; any sane rect will do.
++            return Rectangle::from_size(self.scratchpad[idx].tile.window_size());
++        }
++
+         self.workspaces()
+             .find_map(|(_, _, ws)| ws.popup_target_rect(window))
+             .unwrap()
+@@ -1459,6 +1532,11 @@ impl<W: LayoutElement> Layout<W> {
+     }
+ 
+     pub fn scroll_amount_to_activate(&self, window: &W::Id) -> f64 {
++        // Hidden scratchpad windows are not in any workspace.
++        if self.is_in_scratchpad(window) {
++            return 0.;
++        }
++
+         if let Some(InteractiveMoveState::Moving(move_)) = &self.interactive_move {
+             if move_.tile.window().id() == window {
+                 return 0.;
+@@ -1477,6 +1555,11 @@ impl<W: LayoutElement> Layout<W> {
+     }
+ 
+     pub fn should_trigger_focus_follows_mouse_on(&self, window: &W::Id) -> bool {
++        // Hidden scratchpad windows are not in any workspace.
++        if self.is_in_scratchpad(window) {
++            return false;
++        }
++
+         // During an animation, it's easy to trigger focus-follows-mouse on the previous workspace,
+         // especially when clicking to switch workspace on a bar of some kind. This cancels the
+         // workspace switch, which is annoying and not intended.
+@@ -1512,6 +1595,11 @@ impl<W: LayoutElement> Layout<W> {
+     }
+ 
+     pub fn activate_window(&mut self, window: &W::Id) {
++        // Hidden scratchpad windows are not in any workspace.
++        if self.is_in_scratchpad(window) {
++            return;
++        }
++
+         if let Some(InteractiveMoveState::Moving(move_)) = &self.interactive_move {
+             if move_.tile.window().id() == window {
+                 return;
+@@ -1548,6 +1636,11 @@ impl<W: LayoutElement> Layout<W> {
+     }
+ 
+     pub fn activate_window_without_raising(&mut self, window: &W::Id) {
++        // Hidden scratchpad windows are not in any workspace.
++        if self.is_in_scratchpad(window) {
++            return;
++        }
++
+         if let Some(InteractiveMoveState::Moving(move_)) = &self.interactive_move {
+             if move_.tile.window().id() == window {
+                 return;
+@@ -1700,6 +1793,10 @@ impl<W: LayoutElement> Layout<W> {
+             f(move_.tile.window_mut(), Some(&move_.output));
+         }
+ 
++        for entry in &mut self.scratchpad {
++            f(entry.tile.window_mut(), None);
++        }
++
+         match &mut self.monitor_set {
+             MonitorSet::Normal { monitors, .. } => {
+                 for mon in monitors {
+@@ -1874,6 +1971,11 @@ impl<W: LayoutElement> Layout<W> {
+     }
+ 
+     pub fn consume_or_expel_window_left(&mut self, window: Option<&W::Id>) {
++        // Hidden scratchpad windows are not in any workspace.
++        if window.is_some_and(|id| self.is_in_scratchpad(id)) {
++            return;
++        }
++
+         if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
+             if window.is_none() || window == Some(move_.tile.window().id()) {
+                 return;
+@@ -1897,6 +1999,11 @@ impl<W: LayoutElement> Layout<W> {
+     }
+ 
+     pub fn consume_or_expel_window_right(&mut self, window: Option<&W::Id>) {
++        // Hidden scratchpad windows are not in any workspace.
++        if window.is_some_and(|id| self.is_in_scratchpad(id)) {
++            return;
++        }
++
+         if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
+             if window.is_none() || window == Some(move_.tile.window().id()) {
+                 return;
+@@ -2123,6 +2230,11 @@ impl<W: LayoutElement> Layout<W> {
+         idx: usize,
+         activate: ActivateWindow,
+     ) {
++        // Hidden scratchpad windows are not in any workspace.
++        if window.is_some_and(|id| self.is_in_scratchpad(id)) {
++            return;
++        }
++
+         if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
+             if window.is_none() || window == Some(move_.tile.window().id()) {
+                 return;
+@@ -2247,6 +2359,11 @@ impl<W: LayoutElement> Layout<W> {
+     }
+ 
+     pub fn center_window(&mut self, id: Option<&W::Id>) {
++        // Hidden scratchpad windows are not in any workspace.
++        if id.is_some_and(|id| self.is_in_scratchpad(id)) {
++            return;
++        }
++
+         if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
+             if id.is_none() || id == Some(move_.tile.window().id()) {
+                 return;
+@@ -2375,6 +2492,23 @@ impl<W: LayoutElement> Layout<W> {
+ 
+         let zoom = self.overview_zoom();
+ 
++        let mut hidden_ids = HashSet::new();
++        for entry in &self.scratchpad {
++            let id = entry.tile.window().id();
++            assert!(
++                hidden_ids.insert(format!("{id:?}")),
++                "scratchpad windows must be unique"
++            );
++            assert!(
++                !self.windows().any(|(_, win)| win.id() == id),
++                "a hidden scratchpad window must not also be on a workspace"
++            );
++            assert!(
++                !self.scratchpad_shown.contains(id),
++                "a hidden scratchpad window cannot be marked as shown"
++            );
++        }
++
+         let mut move_win_id = None;
+         if let Some(state) = &self.interactive_move {
+             match state {
+@@ -2970,6 +3104,15 @@ impl<W: LayoutElement> Layout<W> {
+             move_.tile.update_config(view_size, scale, Rc::new(options));
+         }
+ 
++        for entry in &mut self.scratchpad {
++            if let Some(output) = &entry.output {
++                let view_size = output_size(output);
++                let scale = output.current_scale().fractional_scale();
++                let options = Options::clone(&options).adjusted_for_scale(scale);
++                entry.tile.update_config(view_size, scale, Rc::new(options));
++            }
++        }
++
+         match &mut self.monitor_set {
+             MonitorSet::Normal { monitors, .. } => {
+                 for mon in monitors {
+@@ -2994,6 +3137,11 @@ impl<W: LayoutElement> Layout<W> {
+     }
+ 
+     pub fn toggle_window_width(&mut self, window: Option<&W::Id>, forwards: bool) {
++        // Hidden scratchpad windows are not in any workspace.
++        if window.is_some_and(|id| self.is_in_scratchpad(id)) {
++            return;
++        }
++
+         if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
+             if window.is_none() || window == Some(move_.tile.window().id()) {
+                 return;
+@@ -3017,6 +3165,11 @@ impl<W: LayoutElement> Layout<W> {
+     }
+ 
+     pub fn toggle_window_height(&mut self, window: Option<&W::Id>, forwards: bool) {
++        // Hidden scratchpad windows are not in any workspace.
++        if window.is_some_and(|id| self.is_in_scratchpad(id)) {
++            return;
++        }
++
+         if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
+             if window.is_none() || window == Some(move_.tile.window().id()) {
+                 return;
+@@ -3054,6 +3207,11 @@ impl<W: LayoutElement> Layout<W> {
+     }
+ 
+     pub fn set_window_width(&mut self, window: Option<&W::Id>, change: SizeChange) {
++        // Hidden scratchpad windows are not in any workspace.
++        if window.is_some_and(|id| self.is_in_scratchpad(id)) {
++            return;
++        }
++
+         if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
+             if window.is_none() || window == Some(move_.tile.window().id()) {
+                 return;
+@@ -3077,6 +3235,11 @@ impl<W: LayoutElement> Layout<W> {
+     }
+ 
+     pub fn set_window_height(&mut self, window: Option<&W::Id>, change: SizeChange) {
++        // Hidden scratchpad windows are not in any workspace.
++        if window.is_some_and(|id| self.is_in_scratchpad(id)) {
++            return;
++        }
++
+         if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
+             if window.is_none() || window == Some(move_.tile.window().id()) {
+                 return;
+@@ -3100,6 +3263,11 @@ impl<W: LayoutElement> Layout<W> {
+     }
+ 
+     pub fn reset_window_height(&mut self, window: Option<&W::Id>) {
++        // Hidden scratchpad windows are not in any workspace.
++        if window.is_some_and(|id| self.is_in_scratchpad(id)) {
++            return;
++        }
++
+         if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
+             if window.is_none() || window == Some(move_.tile.window().id()) {
+                 return;
+@@ -3130,6 +3298,11 @@ impl<W: LayoutElement> Layout<W> {
+     }
+ 
+     pub fn toggle_window_floating(&mut self, window: Option<&W::Id>) {
++        // Hidden scratchpad windows are not in any workspace.
++        if window.is_some_and(|id| self.is_in_scratchpad(id)) {
++            return;
++        }
++
+         if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
+             if window.is_none() || window == Some(move_.tile.window().id()) {
+                 move_.is_floating = !move_.is_floating;
+@@ -3193,6 +3366,11 @@ impl<W: LayoutElement> Layout<W> {
+     }
+ 
+     pub fn set_window_floating(&mut self, window: Option<&W::Id>, floating: bool) {
++        // Hidden scratchpad windows are not in any workspace.
++        if window.is_some_and(|id| self.is_in_scratchpad(id)) {
++            return;
++        }
++
+         if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
+             if window.is_none() || window == Some(move_.tile.window().id()) {
+                 if move_.is_floating != floating {
+@@ -3246,6 +3424,11 @@ impl<W: LayoutElement> Layout<W> {
+         y: PositionChange,
+         animate: bool,
+     ) {
++        // Hidden scratchpad windows are not in any workspace.
++        if id.is_some_and(|id| self.is_in_scratchpad(id)) {
++            return;
++        }
++
+         if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
+             if id.is_none() || id == Some(move_.tile.window().id()) {
+                 return;
+@@ -3287,6 +3470,11 @@ impl<W: LayoutElement> Layout<W> {
+         target_ws_idx: Option<usize>,
+         activate: ActivateWindow,
+     ) {
++        // Hidden scratchpad windows are not in any workspace.
++        if window.is_some_and(|id| self.is_in_scratchpad(id)) {
++            return;
++        }
++
+         if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
+             if window.is_none() || window == Some(move_.tile.window().id()) {
+                 return;
+@@ -3494,6 +3682,11 @@ impl<W: LayoutElement> Layout<W> {
+     }
+ 
+     pub fn set_fullscreen(&mut self, id: &W::Id, is_fullscreen: bool) {
++        // Hidden scratchpad windows are not in any workspace.
++        if self.is_in_scratchpad(id) {
++            return;
++        }
++
+         // Check if this is a request to unset the windowed fullscreen state.
+         if !is_fullscreen {
+             let mut handled = false;
+@@ -3523,6 +3716,11 @@ impl<W: LayoutElement> Layout<W> {
+     }
+ 
+     pub fn toggle_fullscreen(&mut self, id: &W::Id) {
++        // Hidden scratchpad windows are not in any workspace.
++        if self.is_in_scratchpad(id) {
++            return;
++        }
++
+         if let Some(InteractiveMoveState::Moving(move_)) = &self.interactive_move {
+             if move_.tile.window().id() == id {
+                 return;
+@@ -3538,6 +3736,11 @@ impl<W: LayoutElement> Layout<W> {
+     }
+ 
+     pub fn toggle_windowed_fullscreen(&mut self, id: &W::Id) {
++        // Hidden scratchpad windows are not in any workspace.
++        if self.is_in_scratchpad(id) {
++            return;
++        }
++
+         let (_, window) = self.windows().find(|(_, win)| win.id() == id).unwrap();
+         if window.pending_sizing_mode().is_fullscreen() {
+             // Remove the real fullscreen.
+@@ -3558,6 +3761,11 @@ impl<W: LayoutElement> Layout<W> {
+     }
+ 
+     pub fn set_maximized(&mut self, id: &W::Id, maximize: bool) {
++        // Hidden scratchpad windows are not in any workspace.
++        if self.is_in_scratchpad(id) {
++            return;
++        }
++
+         if let Some(InteractiveMoveState::Moving(move_)) = &self.interactive_move {
+             if move_.tile.window().id() == id {
+                 return;
+@@ -3573,6 +3781,11 @@ impl<W: LayoutElement> Layout<W> {
+     }
+ 
+     pub fn toggle_maximized(&mut self, id: &W::Id) {
++        // Hidden scratchpad windows are not in any workspace.
++        if self.is_in_scratchpad(id) {
++            return;
++        }
++
+         if let Some(InteractiveMoveState::Moving(move_)) = &self.interactive_move {
+             if move_.tile.window().id() == id {
+                 return;
+@@ -3796,6 +4009,11 @@ impl<W: LayoutElement> Layout<W> {
+         output: &Output,
+         start_pos_within_output: Point<f64, Logical>,
+     ) -> bool {
++        // Hidden scratchpad windows are not in any workspace.
++        if self.is_in_scratchpad(&window_id) {
++            return false;
++        }
++
+         if self.interactive_move.is_some() {
+             return false;
+         }
+@@ -3858,6 +4076,11 @@ impl<W: LayoutElement> Layout<W> {
+         output: Output,
+         pointer_pos_within_output: Point<f64, Logical>,
+     ) -> bool {
++        // Hidden scratchpad windows are not in any workspace.
++        if self.is_in_scratchpad(window) {
++            return false;
++        }
++
+         let Some(state) = self.interactive_move.take() else {
+             return false;
+         };
+@@ -4079,6 +4302,11 @@ impl<W: LayoutElement> Layout<W> {
+     }
+ 
+     pub fn interactive_move_end(&mut self, window: &W::Id) {
++        // Hidden scratchpad windows are not in any workspace.
++        if self.is_in_scratchpad(window) {
++            return;
++        }
++
+         let Some(move_) = &self.interactive_move else {
+             return;
+         };
+@@ -4389,6 +4617,11 @@ impl<W: LayoutElement> Layout<W> {
+     }
+ 
+     pub fn interactive_resize_begin(&mut self, window: W::Id, edges: ResizeEdge) -> bool {
++        // Hidden scratchpad windows are not in any workspace.
++        if self.is_in_scratchpad(&window) {
++            return false;
++        }
++
+         match &mut self.monitor_set {
+             MonitorSet::Normal { monitors, .. } => {
+                 for mon in monitors {
+@@ -4416,6 +4649,11 @@ impl<W: LayoutElement> Layout<W> {
+         window: &W::Id,
+         delta: Point<f64, Logical>,
+     ) -> bool {
++        // Hidden scratchpad windows are not in any workspace.
++        if self.is_in_scratchpad(window) {
++            return false;
++        }
++
+         if let Some(InteractiveMoveState::Moving(move_)) = &self.interactive_move {
+             if move_.tile.window().id() == window {
+                 return false;
+@@ -4445,6 +4683,11 @@ impl<W: LayoutElement> Layout<W> {
+     }
+ 
+     pub fn interactive_resize_end(&mut self, window: &W::Id) {
++        // Hidden scratchpad windows are not in any workspace.
++        if self.is_in_scratchpad(window) {
++            return;
++        }
++
+         if let Some(InteractiveMoveState::Moving(move_)) = &self.interactive_move {
+             if move_.tile.window().id() == window {
+                 return;
+@@ -4637,6 +4880,11 @@ impl<W: LayoutElement> Layout<W> {
+     }
+ 
+     pub fn start_open_animation_for_window(&mut self, window: &W::Id) {
++        // Hidden scratchpad windows are not in any workspace.
++        if self.is_in_scratchpad(window) {
++            return;
++        }
++
+         if let Some(InteractiveMoveState::Moving(move_)) = &self.interactive_move {
+             if move_.tile.window().id() == window {
+                 return;
+@@ -4657,6 +4905,11 @@ impl<W: LayoutElement> Layout<W> {
+         xray_has_blocked_out_layers: bool,
+         window: &W::Id,
+     ) {
++        // Hidden scratchpad windows are not in any workspace.
++        if self.is_in_scratchpad(window) {
++            return;
++        }
++
+         let _span = tracy_client::span!("Layout::store_unmap_snapshot");
+ 
+         let zoom = self.overview_zoom();
+@@ -4716,6 +4969,11 @@ impl<W: LayoutElement> Layout<W> {
+     }
+ 
+     pub fn clear_unmap_snapshot(&mut self, window: &W::Id) {
++        // Hidden scratchpad windows are not in any workspace.
++        if self.is_in_scratchpad(window) {
++            return;
++        }
++
+         if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
+             if move_.tile.window().id() == window {
+                 let _ = move_.tile.take_unmap_snapshot();
+@@ -4751,6 +5009,11 @@ impl<W: LayoutElement> Layout<W> {
+         window: &W::Id,
+         blocker: TransactionBlocker,
+     ) {
++        // Hidden scratchpad windows are not in any workspace.
++        if self.is_in_scratchpad(window) {
++            return;
++        }
++
+         let _span = tracy_client::span!("Layout::start_close_animation_for_window");
+ 
+         let zoom = self.overview_zoom();
+@@ -4874,6 +5137,20 @@ impl<W: LayoutElement> Layout<W> {
+             });
+         }
+ 
++        // Hidden scratchpad windows are never active.
++        for entry in &mut self.scratchpad {
++            let win = entry.tile.window_mut();
++            win.set_active_in_column(true);
++            win.set_floating(true);
++            win.set_activated(false);
++            win.set_interactive_resize(None);
++            if let Some(output) = &entry.output {
++                win.set_bounds(output_size(output).to_i32_round());
++            }
++            win.send_pending_configure();
++            win.refresh();
++        }
++
+         match &mut self.monitor_set {
+             MonitorSet::Normal {
+                 monitors,
+@@ -4996,8 +5273,147 @@ impl<W: LayoutElement> Layout<W> {
+         moving_window.chain(rest)
+     }
+ 
++    fn scratchpad_index(&self, window: &W::Id) -> Option<usize> {
++        self.scratchpad
++            .iter()
++            .position(|e| e.tile.window().id() == window)
++    }
++
++    /// Whether the window is hidden in the scratchpad.
++    pub fn is_in_scratchpad(&self, window: &W::Id) -> bool {
++        self.scratchpad_index(window).is_some()
++    }
++
++    /// Number of windows hidden in the scratchpad.
++    pub fn scratchpad_len(&self) -> usize {
++        self.scratchpad.len()
++    }
++
++    /// Hides a window (by default the focused one) in the scratchpad.
++    pub fn move_window_to_scratchpad(&mut self, window: Option<&W::Id>) {
++        let id = match window {
++            Some(id) => id.clone(),
++            None => match self.focus() {
++                Some(win) => win.id().clone(),
++                None => return,
++            },
++        };
++
++        if self.is_in_scratchpad(&id) {
++            return;
++        }
++
++        // Leave a window that is being dragged alone.
++        if let Some(state) = &self.interactive_move {
++            let busy = match state {
++                InteractiveMoveState::Starting { window_id, .. } => *window_id == id,
++                InteractiveMoveState::Moving(move_) => *move_.tile.window().id() == id,
++            };
++            if busy {
++                return;
++            }
++        }
++
++        let Some((output, was_floating)) = self
++            .workspaces()
++            .find(|(_, _, ws)| ws.has_window(&id))
++            .map(|(mon, _, ws)| (mon.map(|m| m.output.clone()), ws.is_floating(&id)))
++        else {
++            return;
++        };
++
++        // A hidden window comes back floating, so leave fullscreen and maximized first.
++        self.set_fullscreen(&id, false);
++        self.set_maximized(&id, false);
++
++        let Some(mut removed) = self.remove_window(&id, Transaction::new()) else {
++            return;
++        };
++        removed.tile.stop_move_animations();
++
++        // A window that was tiled gets a comfortable floating size, centred when shown.
++        if !was_floating && removed.tile.floating_window_size.is_none() {
++            if let Some(output) = &output {
++                let size = output_size(output);
++                removed.tile.floating_window_size =
++                    Some(Size::from(((size.w * 0.6) as i32, (size.h * 0.7) as i32)));
++            }
++        }
++
++        self.scratchpad.push(ScratchpadTile {
++            tile: removed.tile,
++            width: removed.width,
++            is_full_width: removed.is_full_width,
++            output,
++            center_on_show: !was_floating,
++        });
++    }
++
++    /// Shows every hidden scratchpad window, floating on the active workspace, or hides the
++    /// shown ones again.
++    pub fn toggle_scratchpad(&mut self) {
++        // Forget shown windows that were closed or made tiled again: they left the scratchpad.
++        let shown: Vec<W::Id> = self
++            .scratchpad_shown
++            .iter()
++            .filter(|id| {
++                self.workspaces()
++                    .any(|(_, _, ws)| ws.has_window(id) && ws.is_floating(id))
++            })
++            .cloned()
++            .collect();
++        self.scratchpad_shown = shown.clone();
++
++        if !shown.is_empty() {
++            for id in shown {
++                self.move_window_to_scratchpad(Some(&id));
++            }
++            return;
++        }
++
++        if self.scratchpad.is_empty() {
++            return;
++        }
++
++        let MonitorSet::Normal {
++            monitors,
++            active_monitor_idx,
++            ..
++        } = &mut self.monitor_set
++        else {
++            return;
++        };
++        let mon = &mut monitors[*active_monitor_idx];
++        let ws_id = mon.active_workspace_ref().id();
++
++        let mut to_center = Vec::new();
++        for entry in mem::take(&mut self.scratchpad) {
++            let id = entry.tile.window().id().clone();
++            if entry.center_on_show {
++                to_center.push(id.clone());
++            }
++            mon.add_tile(
++                entry.tile,
++                MonitorAddWindowTarget::Workspace {
++                    id: ws_id,
++                    column_idx: None,
++                },
++                ActivateWindow::Yes,
++                true,
++                entry.width,
++                entry.is_full_width,
++                true,
++            );
++            self.scratchpad_shown.push(id);
++        }
++
++        for id in to_center {
++            self.center_window(Some(&id));
++        }
++    }
++
+     pub fn has_window(&self, window: &W::Id) -> bool {
+-        self.windows().any(|(_, win)| win.id() == window)
++        self.windows().any(|(_, win)| win.id() == window) || self.is_in_scratchpad(window)
+     }
+ 
+     pub fn is_overview_open(&self) -> bool {
+diff --git a/src/layout/tests.rs b/src/layout/tests.rs
+index 31265dd9..a9de520f 100644
+--- a/src/layout/tests.rs
++++ b/src/layout/tests.rs
+@@ -617,6 +617,11 @@ enum Op {
+         #[proptest(strategy = "proptest::option::of(1..=5usize)")]
+         id: Option<usize>,
+     },
++    MoveWindowToScratchpad {
++        #[proptest(strategy = "proptest::option::of(1..=5usize)")]
++        id: Option<usize>,
++    },
++    ToggleScratchpad,
+     SetWindowFloating {
+         #[proptest(strategy = "proptest::option::of(1..=5usize)")]
+         id: Option<usize>,
+@@ -1351,6 +1356,11 @@ impl Op {
+                 let id = id.filter(|id| layout.has_window(id));
+                 layout.toggle_window_floating(id.as_ref());
+             }
++            Op::MoveWindowToScratchpad { id } => {
++                let id = id.filter(|id| layout.has_window(id));
++                layout.move_window_to_scratchpad(id.as_ref());
++            }
++            Op::ToggleScratchpad => layout.toggle_scratchpad(),
+             Op::SetWindowFloating { id, floating } => {
+                 let id = id.filter(|id| layout.has_window(id));
+                 layout.set_window_floating(id.as_ref(), floating);
+@@ -3929,3 +3939,140 @@ proptest! {
+         check_ops_with_options(options, ops);
+     }
+ }
++
++fn workspace_count(layout: &Layout<TestWindow>) -> usize {
++    layout.workspaces().count()
++}
++
++fn workspace_with_window(layout: &Layout<TestWindow>, id: usize) -> Option<WorkspaceId> {
++    layout
++        .workspaces()
++        .find(|(_, _, ws)| ws.has_window(&id))
++        .map(|(_, _, ws)| ws.id())
++}
++
++#[test]
++fn scratchpad_hides_window_without_extra_workspace() {
++    let ops = [
++        Op::AddOutput(1),
++        Op::AddWindow {
++            params: TestWindowParams::new(0),
++        },
++        Op::AddWindow {
++            params: TestWindowParams::new(1),
++        },
++    ];
++    let mut layout = check_ops(ops);
++    let workspaces_before = workspace_count(&layout);
++
++    check_ops_on_layout(&mut layout, [Op::MoveWindowToScratchpad { id: Some(1) }]);
++
++    assert!(layout.is_in_scratchpad(&1));
++    assert!(layout.has_window(&1), "hidden windows still exist");
++    assert!(workspace_with_window(&layout, 1).is_none());
++    assert!(!layout.windows().any(|(_, w)| w.id() == &1));
++    assert_eq!(workspace_count(&layout), workspaces_before);
++    assert_eq!(layout.focus().map(|w| *w.id()), Some(0));
++}
++
++#[test]
++fn scratchpad_toggle_shows_floating_on_active_workspace_and_hides_again() {
++    let ops = [
++        Op::AddOutput(1),
++        Op::AddWindow {
++            params: TestWindowParams::new(0),
++        },
++        Op::AddWindow {
++            params: TestWindowParams::new(1),
++        },
++        Op::AddWindow {
++            params: TestWindowParams::new(2),
++        },
++        Op::MoveWindowToScratchpad { id: Some(1) },
++        Op::MoveWindowToScratchpad { id: Some(2) },
++        // Show them on another workspace than the one they came from.
++        Op::FocusWorkspaceDown,
++        Op::ToggleScratchpad,
++    ];
++    let mut layout = check_ops(ops);
++
++    let active = layout.active_workspace().unwrap().id();
++    for id in [1, 2] {
++        assert!(!layout.is_in_scratchpad(&id));
++        assert_eq!(workspace_with_window(&layout, id), Some(active));
++        let ws = layout.active_workspace().unwrap();
++        assert!(ws.is_floating(&id), "shown scratchpad windows float");
++    }
++    assert_eq!(layout.focus().map(|w| *w.id()), Some(2));
++
++    check_ops_on_layout(&mut layout, [Op::ToggleScratchpad]);
++    assert!(layout.is_in_scratchpad(&1));
++    assert!(layout.is_in_scratchpad(&2));
++    assert_eq!(layout.scratchpad_len(), 2);
++    assert!(workspace_with_window(&layout, 0).is_some());
++}
++
++#[test]
++fn scratchpad_window_made_tiled_leaves_the_scratchpad() {
++    let ops = [
++        Op::AddOutput(1),
++        Op::AddWindow {
++            params: TestWindowParams::new(0),
++        },
++        Op::AddWindow {
++            params: TestWindowParams::new(1),
++        },
++        Op::MoveWindowToScratchpad { id: Some(1) },
++        Op::ToggleScratchpad,
++        Op::ToggleWindowFloating { id: Some(1) },
++        // Nothing is shown any more, so this shows the (empty) scratchpad: a no-op.
++        Op::ToggleScratchpad,
++    ];
++    let layout = check_ops(ops);
++    assert!(!layout.is_in_scratchpad(&1));
++    assert!(workspace_with_window(&layout, 1).is_some());
++}
++
++#[test]
++fn scratchpad_hidden_window_can_close_and_ignores_requests() {
++    let ops = [
++        Op::AddOutput(1),
++        Op::AddWindow {
++            params: TestWindowParams::new(0),
++        },
++        Op::AddWindow {
++            params: TestWindowParams::new(1),
++        },
++        Op::MoveWindowToScratchpad { id: Some(1) },
++        Op::FullscreenWindow(1),
++        Op::ToggleWindowFloating { id: Some(1) },
++        Op::MoveWindowToWorkspace {
++            window_id: Some(1),
++            workspace_idx: 1,
++        },
++        Op::Communicate(1),
++        Op::CloseWindow(1),
++        Op::ToggleScratchpad,
++    ];
++    let layout = check_ops(ops);
++    assert!(!layout.has_window(&1));
++    assert_eq!(layout.scratchpad_len(), 0);
++}
++
++#[test]
++fn scratchpad_survives_output_removal_and_readd() {
++    let ops = [
++        Op::AddOutput(1),
++        Op::AddWindow {
++            params: TestWindowParams::new(0),
++        },
++        Op::MoveWindowToScratchpad { id: Some(0) },
++        Op::RemoveOutput(1),
++        Op::ToggleScratchpad,
++        Op::AddOutput(2),
++        Op::ToggleScratchpad,
++    ];
++    let layout = check_ops(ops);
++    assert!(!layout.is_in_scratchpad(&0));
++    assert!(workspace_with_window(&layout, 0).is_some());
++}
