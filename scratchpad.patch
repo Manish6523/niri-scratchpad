@@ -1,0 +1,1698 @@
+diff --git a/niri-config/src/binds.rs b/niri-config/src/binds.rs
+index 0be7596f..273f1cc0 100644
+--- a/niri-config/src/binds.rs
++++ b/niri-config/src/binds.rs
+@@ -340,6 +340,10 @@ pub enum Action {
+     MoveWindowToTiling,
+     #[knuffel(skip)]
+     MoveWindowToTilingById(u64),
++    MoveWindowToScratchpad,
++    #[knuffel(skip)]
++    MoveWindowToScratchpadById(u64),
++    ToggleScratchpad,
+     FocusFloating,
+     FocusTiling,
+     SwitchFocusBetweenFloatingAndTiling,
+@@ -673,6 +677,11 @@ impl From<niri_ipc::Action> for Action {
+             niri_ipc::Action::MoveWindowToTiling { id: Some(id) } => {
+                 Self::MoveWindowToTilingById(id)
+             }
++            niri_ipc::Action::MoveWindowToScratchpad { id: None } => Self::MoveWindowToScratchpad,
++            niri_ipc::Action::MoveWindowToScratchpad { id: Some(id) } => {
++                Self::MoveWindowToScratchpadById(id)
++            }
++            niri_ipc::Action::ToggleScratchpad {} => Self::ToggleScratchpad,
+             niri_ipc::Action::FocusFloating {} => Self::FocusFloating,
+             niri_ipc::Action::FocusTiling {} => Self::FocusTiling,
+             niri_ipc::Action::SwitchFocusBetweenFloatingAndTiling {} => {
+diff --git a/niri-ipc/src/lib.rs b/niri-ipc/src/lib.rs
+index 0aa3cb4f..0bee5f89 100644
+--- a/niri-ipc/src/lib.rs
++++ b/niri-ipc/src/lib.rs
+@@ -831,6 +831,19 @@ pub enum Action {
+         #[cfg_attr(feature = "clap", arg(long))]
+         id: Option<u64>,
+     },
++    /// Hide the focused window in the hidden scratchpad.
++    ///
++    /// Hidden windows are not on any workspace: they do not show up in workspace lists, the
++    /// overview, or when switching workspaces.
++    MoveWindowToScratchpad {
++        /// Id of the window to hide.
++        ///
++        /// If `None`, uses the focused window.
++        #[cfg_attr(feature = "clap", arg(long))]
++        id: Option<u64>,
++    },
++    /// Show all hidden scratchpad windows floating on the focused workspace, or hide them again.
++    ToggleScratchpad {},
+     /// Switches focus to the floating layout.
+     FocusFloating {},
+     /// Switches focus to the tiling layout.
+diff --git a/src/input/mod.rs b/src/input/mod.rs
+index f1ad4932..8fc16171 100644
+--- a/src/input/mod.rs
++++ b/src/input/mod.rs
+@@ -2149,6 +2149,25 @@ impl State {
+                     self.niri.queue_redraw_all();
+                 }
+             }
++            Action::MoveWindowToScratchpad => {
++                self.niri.layout.move_window_to_scratchpad(None);
++                // FIXME: granular
++                self.niri.queue_redraw_all();
++            }
++            Action::MoveWindowToScratchpadById(id) => {
++                let window = self.niri.layout.windows().find(|(_, m)| m.id().get() == id);
++                let window = window.map(|(_, m)| m.window.clone());
++                if let Some(window) = window {
++                    self.niri.layout.move_window_to_scratchpad(Some(&window));
++                    // FIXME: granular
++                    self.niri.queue_redraw_all();
++                }
++            }
++            Action::ToggleScratchpad => {
++                self.niri.layout.toggle_scratchpad();
++                // FIXME: granular
++                self.niri.queue_redraw_all();
++            }
+             Action::FocusFloating => {
+                 self.niri.layout.focus_floating();
+                 self.maybe_warp_cursor_to_focus();
+diff --git a/src/ipc/server.rs b/src/ipc/server.rs
+index db71da6d..1ccb572d 100644
+--- a/src/ipc/server.rs
++++ b/src/ipc/server.rs
+@@ -598,12 +598,13 @@ impl State {
+ 
+         let mut events = Vec::new();
+         let layout = &self.niri.layout;
+-        let focused_ws_id = layout.active_workspace().map(|ws| ws.id().get());
++        let focused_ws_id = layout.active_regular_workspace().map(|ws| ws.id().get());
+ 
+         // Check for workspace changes.
+         let mut seen = HashSet::new();
+         let mut need_workspaces_changed = false;
+-        for (mon, ws_idx, ws) in layout.workspaces() {
++        // The hidden scratchpad workspaces are never listed.
++        for (mon, ws_idx, ws) in layout.workspaces().filter(|(_, _, ws)| !ws.is_special()) {
+             let id = ws.id().get();
+             seen.insert(id);
+ 
+@@ -645,7 +646,7 @@ impl State {
+             }
+ 
+             // Check if this workspace became active.
+-            let is_active = mon.is_some_and(|mon| mon.active_workspace_idx() == ws_idx);
++            let is_active = mon.is_some_and(|mon| mon.base_workspace_idx() == ws_idx);
+             if is_active && !ipc_ws.is_active {
+                 events.push(Event::WorkspaceActivated { id, focused: false });
+             }
+@@ -661,6 +662,7 @@ impl State {
+ 
+             let workspaces = layout
+                 .workspaces()
++                .filter(|(_, _, ws)| !ws.is_special())
+                 .map(|(mon, ws_idx, ws)| {
+                     let id = ws.id().get();
+                     Workspace {
+@@ -669,7 +671,7 @@ impl State {
+                         name: ws.name().cloned(),
+                         output: mon.map(|mon| mon.output_name().clone()),
+                         is_urgent: ws.is_urgent(),
+-                        is_active: mon.is_some_and(|mon| mon.active_workspace_idx() == ws_idx),
++                        is_active: mon.is_some_and(|mon| mon.base_workspace_idx() == ws_idx),
+                         is_focused: Some(id) == focused_ws_id,
+                         active_window_id: ws.active_window().map(|win| win.id().get()),
+                     }
+diff --git a/src/layout/mod.rs b/src/layout/mod.rs
+index 5c4dd639..e2559e35 100644
+--- a/src/layout/mod.rs
++++ b/src/layout/mod.rs
+@@ -740,12 +740,15 @@ impl<W: LayoutElement> Layout<W> {
+                 active_monitor_idx,
+             } => {
+                 let primary = &mut monitors[primary_idx];
++                primary.close_special();
+ 
+                 let mut stopped_primary_ws_switch = false;
+ 
+                 let mut workspaces = vec![];
+                 for i in (0..primary.workspaces.len()).rev() {
+-                    if primary.workspaces[i].original_output.matches(&output) {
++                    if !primary.workspaces[i].is_special
++                        && primary.workspaces[i].original_output.matches(&output)
++                    {
+                         let ws = primary.workspaces.remove(i);
+ 
+                         // FIXME: this can be coded in a way that the workspace switch won't be
+@@ -790,7 +793,7 @@ impl<W: LayoutElement> Layout<W> {
+ 
+                 if stopped_primary_ws_switch
+                     || (primary.options.layout.empty_workspace_above_first
+-                        && primary.workspaces.len() == 2)
++                        && primary.regular_len() == 2)
+                 {
+                     primary.clean_up_workspaces();
+                 }
+@@ -855,7 +858,7 @@ impl<W: LayoutElement> Layout<W> {
+ 
+                 self.last_active_workspace_id.insert(
+                     monitor.output_name().clone(),
+-                    monitor.workspaces[monitor.active_workspace_idx].id(),
++                    monitor.workspaces[monitor.base_workspace_idx()].id(),
+                 );
+ 
+                 let mut workspaces = monitor.into_workspaces();
+@@ -1152,33 +1155,14 @@ impl<W: LayoutElement> Layout<W> {
+         match &mut self.monitor_set {
+             MonitorSet::Normal { monitors, .. } => {
+                 for mon in monitors {
+-                    for (idx, ws) in mon.workspaces.iter_mut().enumerate() {
++                    for ws in mon.workspaces.iter_mut() {
+                         if ws.has_window(window) {
+                             let removed = ws.remove_tile(window, transaction);
+ 
+-                            // Clean up empty workspaces that are not active and not last.
+-                            if !ws.has_windows_or_name()
+-                                && idx != mon.active_workspace_idx
+-                                && idx != mon.workspaces.len() - 1
+-                                && mon.workspace_switch.is_none()
+-                            {
+-                                mon.workspaces.remove(idx);
+-
+-                                if idx < mon.active_workspace_idx {
+-                                    mon.active_workspace_idx -= 1;
+-                                }
+-                            }
+-
+-                            // Special case handling when empty_workspace_above_first is set and all
+-                            // workspaces are empty.
+-                            if mon.options.layout.empty_workspace_above_first
+-                                && mon.workspaces.len() == 2
+-                                && mon.workspace_switch.is_none()
+-                            {
+-                                assert!(!mon.workspaces[0].has_windows_or_name());
+-                                assert!(!mon.workspaces[1].has_windows_or_name());
+-                                mon.workspaces.remove(1);
+-                                mon.active_workspace_idx = 0;
++                            // Clean up empty workspaces that are not active and not last (and
++                            // never the scratchpad or the workspace under it).
++                            if mon.workspace_switch.is_none() {
++                                mon.clean_up_workspaces();
+                             }
+                             return Some(removed);
+                         }
+@@ -1311,6 +1295,9 @@ impl<W: LayoutElement> Layout<W> {
+         if let WorkspaceReference::Index(index) = reference {
+             self.active_monitor().and_then(|m| {
+                 let index = index.saturating_sub(1) as usize;
++                if index >= m.regular_len() {
++                    return None;
++                }
+                 m.workspaces.get_mut(index)
+             })
+         } else {
+@@ -1532,6 +1519,11 @@ impl<W: LayoutElement> Layout<W> {
+                 if ws.activate_window(window) {
+                     *active_monitor_idx = monitor_idx;
+ 
++                    if workspace_idx == mon.special_idx() {
++                        mon.open_special();
++                        return;
++                    }
++
+                     // If currently in the middle of a vertical swipe between the target workspace
+                     // and some other, don't switch the workspace.
+                     match &mon.workspace_switch {
+@@ -1568,6 +1560,13 @@ impl<W: LayoutElement> Layout<W> {
+                 if ws.activate_window_without_raising(window) {
+                     *active_monitor_idx = monitor_idx;
+ 
++                    // Focus moving between windows already inside the open scratchpad must not
++                    // close it (it is "workspace_idx == special_idx" whenever this fires for a
++                    // window inside it, since the scratchpad only ever takes input while open).
++                    if workspace_idx == mon.special_idx() {
++                        return;
++                    }
++
+                     // If currently in the middle of a vertical swipe between the target workspace
+                     // and some other, don't switch the workspace.
+                     match &mon.workspace_switch {
+@@ -1610,6 +1609,21 @@ impl<W: LayoutElement> Layout<W> {
+         Some(&mon.workspaces[mon.active_workspace_idx])
+     }
+ 
++    /// The active workspace, or the one under the open scratchpad (what workspace lists show).
++    pub fn active_regular_workspace(&self) -> Option<&Workspace<W>> {
++        let MonitorSet::Normal {
++            monitors,
++            active_monitor_idx,
++            ..
++        } = &self.monitor_set
++        else {
++            return None;
++        };
++
++        let mon = &monitors[*active_monitor_idx];
++        Some(&mon.workspaces[mon.base_workspace_idx()])
++    }
++
+     pub fn active_workspace_mut(&mut self) -> Option<&mut Workspace<W>> {
+         let MonitorSet::Normal {
+             monitors,
+@@ -1679,8 +1693,14 @@ impl<W: LayoutElement> Layout<W> {
+             MonitorSet::Normal { monitors, .. } => {
+                 for mon in monitors {
+                     for ws in &mon.workspaces {
++                        // Apps in a closed scratchpad are hidden from window lists (IPC, docks,
++                        // taskbars); while it is open they are listed, on no listed workspace.
++                        if ws.is_special && !mon.is_special_open() {
++                            continue;
++                        }
++                        let ws_id = (!ws.is_special).then(|| ws.id());
+                         for (tile, layout) in ws.tiles_with_ipc_layouts() {
+-                            f(tile.window(), Some(&mon.output), Some(ws.id()), layout);
++                            f(tile.window(), Some(&mon.output), ws_id, layout);
+                         }
+                     }
+                 }
+@@ -3327,7 +3347,7 @@ impl<W: LayoutElement> Layout<W> {
+             }
+ 
+             let mon = &monitors[new_idx];
+-            if mon.workspaces.len() <= workspace_idx {
++            if target_ws_idx.is_some() && mon.regular_len() <= workspace_idx {
+                 return;
+             }
+ 
+@@ -3413,7 +3433,11 @@ impl<W: LayoutElement> Layout<W> {
+ 
+             let workspace_idx = target_ws_idx
+                 .unwrap_or(monitors[new_idx].active_workspace_idx)
+-                .min(monitors[new_idx].workspaces.len() - 1);
++                .min(if target_ws_idx.is_some() {
++                    monitors[new_idx].last_idx()
++                } else {
++                    monitors[new_idx].special_idx()
++                });
+             self.add_column_by_idx(new_idx, workspace_idx, column, activate);
+         }
+     }
+@@ -3463,7 +3487,7 @@ impl<W: LayoutElement> Layout<W> {
+ 
+         let current = &mut monitors[current_idx];
+ 
+-        if current.workspaces.len() <= old_idx {
++        if current.regular_len() <= old_idx {
+             return false;
+         }
+ 
+@@ -4225,9 +4249,9 @@ impl<W: LayoutElement> Layout<W> {
+                         if mon.options.layout.empty_workspace_above_first && ws_idx == 0 {
+                             // Reuse the top empty workspace.
+                             0
+-                        } else if mon.workspaces.len() - 1 <= ws_idx {
++                        } else if mon.last_idx() <= ws_idx {
+                             // Reuse the bottom empty workspace.
+-                            mon.workspaces.len() - 1
++                            mon.last_idx()
+                         } else {
+                             mon.add_workspace_at(ws_idx);
+                             ws_idx
+@@ -4532,6 +4556,10 @@ impl<W: LayoutElement> Layout<W> {
+         let Some(ws) = ws else {
+             return;
+         };
++        // The hidden scratchpad workspace stays unnamed.
++        if ws.is_special {
++            return;
++        }
+ 
+         ws.name.replace(name);
+ 
+@@ -4558,11 +4586,7 @@ impl<W: LayoutElement> Layout<W> {
+             {
+                 monitor.add_workspace_top();
+             }
+-            if monitor
+-                .workspaces
+-                .last()
+-                .is_some_and(|last| last.id() == wsid)
+-            {
++            if monitor.workspaces[monitor.last_idx()].id() == wsid {
+                 monitor.add_workspace_bottom();
+             }
+         }
+@@ -4588,11 +4612,107 @@ impl<W: LayoutElement> Layout<W> {
+         };
+ 
+         for mon in monitors {
++            // The overview shows the regular workspaces; close the scratchpad first.
++            if self.overview_open {
++                mon.close_special();
++            }
+             mon.overview_open = self.overview_open;
+             mon.set_overview_progress(self.overview_progress.as_ref());
+         }
+     }
+ 
++    /// Opens or closes the hidden scratchpad workspace on the active monitor, on top of the
++    /// active workspace.
++    pub fn toggle_scratchpad(&mut self) {
++        // Don't change workspaces under a window that is being dragged.
++        if self.interactive_move.is_some() {
++            return;
++        }
++        if self.overview_open {
++            self.close_overview();
++        }
++        if let Some(mon) = self.active_monitor() {
++            mon.toggle_special();
++        }
++    }
++
++    /// Moves a window (by default the focused one) into the hidden scratchpad workspace of its
++    /// monitor without showing it. A window already in the scratchpad goes back to the workspace
++    /// under it.
++    pub fn move_window_to_scratchpad(&mut self, window: Option<&W::Id>) {
++        if let Some(InteractiveMoveState::Moving(move_)) = &self.interactive_move {
++            if window.is_none_or(|win| win == move_.tile.window().id()) {
++                return;
++            }
++        }
++
++        let MonitorSet::Normal {
++            monitors,
++            active_monitor_idx,
++            ..
++        } = &mut self.monitor_set
++        else {
++            return;
++        };
++
++        let (mon_idx, ws_idx) = match window {
++            Some(window) => {
++                let found = monitors.iter().enumerate().find_map(|(mon_idx, mon)| {
++                    mon.workspaces
++                        .iter()
++                        .position(|ws| ws.has_window(window))
++                        .map(|ws_idx| (mon_idx, ws_idx))
++                });
++                let Some(found) = found else {
++                    return;
++                };
++                found
++            }
++            None => (
++                *active_monitor_idx,
++                monitors[*active_monitor_idx].active_workspace_idx,
++            ),
++        };
++
++        let mon = &mut monitors[mon_idx];
++        if mon.workspace_switch.is_some() {
++            // Wait for the switch to settle; the indices are in motion.
++            return;
++        }
++
++        let special_idx = mon.special_idx();
++        let target_idx = if ws_idx == special_idx {
++            mon.base_workspace_idx()
++        } else {
++            special_idx
++        };
++        let target_id = mon.workspaces[target_idx].id();
++
++        let transaction = Transaction::new();
++        let ws = &mut mon.workspaces[ws_idx];
++        let removed = match window {
++            Some(window) => ws.remove_tile(window, transaction),
++            None => match ws.remove_active_tile(transaction) {
++                Some(removed) => removed,
++                None => return,
++            },
++        };
++
++        mon.add_tile(
++            removed.tile,
++            MonitorAddWindowTarget::Workspace {
++                id: target_id,
++                column_idx: None,
++            },
++            ActivateWindow::No,
++            false,
++            removed.width,
++            removed.is_full_width,
++            removed.is_floating,
++        );
++        mon.clean_up_workspaces();
++    }
++
+     pub fn toggle_overview(&mut self) {
+         self.overview_open = !self.overview_open;
+ 
+diff --git a/src/layout/monitor.rs b/src/layout/monitor.rs
+index 53c06069..8176cd3a 100644
+--- a/src/layout/monitor.rs
++++ b/src/layout/monitor.rs
+@@ -7,6 +7,7 @@ use niri_config::{CornerRadius, LayoutPart};
+ use smithay::backend::renderer::element::utils::{
+     CropRenderElement, Relocate, RelocateRenderElement, RescaleRenderElement,
+ };
++use smithay::backend::renderer::element::Kind;
+ use smithay::output::Output;
+ use smithay::utils::{Logical, Point, Rectangle, Size};
+ 
+@@ -23,7 +24,7 @@ use crate::input::swipe_tracker::SwipeTracker;
+ use crate::niri_render_elements;
+ use crate::render_helpers::renderer::NiriRenderer;
+ use crate::render_helpers::shadow::ShadowRenderElement;
+-use crate::render_helpers::solid_color::SolidColorRenderElement;
++use crate::render_helpers::solid_color::{SolidColorBuffer, SolidColorRenderElement};
+ use crate::render_helpers::xray::XrayPos;
+ use crate::render_helpers::RenderCtx;
+ use crate::rubber_band::RubberBand;
+@@ -88,8 +89,20 @@ pub struct Monitor<W: LayoutElement> {
+     pub(super) options: Rc<Options>,
+     /// Layout config overrides for this monitor.
+     layout_config: Option<niri_config::LayoutPart>,
++    /// The workspace under the open hidden scratchpad workspace.
++    ///
++    /// The scratchpad workspace is always the last one. It is `Some` exactly when the scratchpad
++    /// is open, and the scratchpad is then the active workspace.
++    pub(super) special_return: Option<WorkspaceId>,
++    /// Dim layer drawn between the open scratchpad and the workspace under it.
++    special_dim: SolidColorBuffer,
++    /// Open/close animation of the scratchpad: 1 is fully shown, 0 fully hidden.
++    special_anim: Option<Animation>,
+ }
+ 
++/// Opacity of the dim layer behind the open scratchpad workspace.
++const SPECIAL_DIM_ALPHA: f32 = 0.45;
++
+ #[derive(Debug)]
+ pub enum WorkspaceSwitch {
+     Animation(Animation),
+@@ -304,6 +317,25 @@ impl<W: LayoutElement> Monitor<W> {
+         let view_size = output_size(&output);
+         let working_area = compute_working_area(&output);
+ 
++        // Take out a hidden scratchpad workspace carried over from a disconnected output. Extra
++        // ones (several outputs went away) become regular workspaces.
++        let mut special = None;
++        let mut idx = 0;
++        while idx < workspaces.len() {
++            if !workspaces[idx].is_special {
++                idx += 1;
++                continue;
++            }
++            let mut ws = workspaces.remove(idx);
++            if special.is_none() {
++                special = Some(ws);
++            } else if ws.has_windows_or_name() {
++                ws.is_special = false;
++                workspaces.insert(idx, ws);
++                idx += 1;
++            }
++        }
++
+         // Prepare the workspaces: set output, empty first, empty last.
+         let mut active_workspace_idx = 0;
+ 
+@@ -327,6 +359,14 @@ impl<W: LayoutElement> Monitor<W> {
+         let ws = Workspace::new(output.clone(), clock.clone(), options.clone());
+         workspaces.push(ws);
+ 
++        // The hidden scratchpad workspace always goes last.
++        let mut special =
++            special.unwrap_or_else(|| Workspace::new(output.clone(), clock.clone(), options.clone()));
++        special.is_special = true;
++        special.set_output(Some(output.clone()));
++        special.update_config(options.clone());
++        workspaces.push(special);
++
+         Self {
+             output_name: output.name(),
+             output,
+@@ -344,8 +384,133 @@ impl<W: LayoutElement> Monitor<W> {
+             workspace_switch: None,
+             clock,
+             base_options,
++            special_dim: SolidColorBuffer::new(view_size, [0., 0., 0., SPECIAL_DIM_ALPHA]),
+             options,
+             layout_config,
++            special_return: None,
++            special_anim: None,
++        }
++    }
++
++    /// Index of the hidden scratchpad workspace (always the last one).
++    pub fn special_idx(&self) -> usize {
++        self.workspaces.len() - 1
++    }
++
++    /// Index of the last regular workspace (the empty one at the bottom).
++    pub fn last_idx(&self) -> usize {
++        self.workspaces.len() - 2
++    }
++
++    /// Number of regular workspaces (all but the hidden scratchpad).
++    pub fn regular_len(&self) -> usize {
++        self.workspaces.len() - 1
++    }
++
++    pub fn is_special_open(&self) -> bool {
++        self.special_return.is_some()
++    }
++
++    fn special_return_idx(&self) -> Option<usize> {
++        let id = self.special_return?;
++        self.workspaces.iter().position(|ws| ws.id() == id)
++    }
++
++    /// The workspace that navigation is relative to: the one under the open scratchpad, or the
++    /// active one.
++    pub fn base_workspace_idx(&self) -> usize {
++        if self.is_special_open() {
++            self.special_return_idx().unwrap_or(self.last_idx())
++        } else {
++            self.active_workspace_idx
++        }
++    }
++
++    /// Opens the hidden scratchpad workspace on top of the active workspace.
++    pub fn open_special(&mut self) {
++        if self.is_special_open() {
++            return;
++        }
++
++        self.workspace_switch = None;
++        self.special_return = Some(self.workspaces[self.active_workspace_idx].id());
++        self.active_workspace_idx = self.special_idx();
++        self.start_special_anim(1.);
++        self.clean_up_workspaces();
++    }
++
++    /// Animates the scratchpad towards shown (1) or hidden (0), with niri's workspace switch
++    /// animation, continuing from wherever a running animation is.
++    fn start_special_anim(&mut self, to: f64) {
++        let from = self
++            .special_anim
++            .as_ref()
++            .map_or(1. - to, |anim| anim.value());
++        let config = self.options.animations.workspace_switch.0;
++        self.special_anim = Some(Animation::new(self.clock.clone(), from, to, 0., config));
++    }
++
++    fn special_progress(&self) -> f64 {
++        match &self.special_anim {
++            Some(anim) => anim.value(),
++            None if self.is_special_open() => 1.,
++            None => 0.,
++        }
++    }
++
++    /// Where a workspace sits when it fills the view, ignoring workspace switches.
++    fn screen_workspace_geo(&self) -> Rectangle<f64, Logical> {
++        let scale = self.scale.fractional_scale();
++        let ws_size = self.workspace_size(self.overview_zoom());
++        let offset = (self.view_size.to_point() - ws_size.to_point()).downscale(2.);
++        let offset = offset.to_physical_precise_round(scale).to_logical(scale);
++        Rectangle::new(offset, ws_size)
++    }
++
++    /// The scratchpad as drawn: while open, and while its close animation runs. It slides down
++    /// from above the view as it opens. Returns the workspace, its geometry and the progress.
++    fn special_visual(&self) -> Option<(&Workspace<W>, Rectangle<f64, Logical>, f64)> {
++        let geo = if self.is_special_open() {
++            self.special_with_render_geo()?.1
++        } else {
++            // Closing: slide out in place, unless the overview is taking over the view.
++            self.special_anim.as_ref()?;
++            if self.overview_progress.is_some() {
++                return None;
++            }
++            self.screen_workspace_geo()
++        };
++
++        let progress = self.special_progress();
++        let scale = self.scale.fractional_scale();
++        let height = self.workspace_size_with_gap(self.overview_zoom()).h;
++        let mut geo = geo;
++        geo.loc.y -= (1. - progress) * height;
++        geo.loc = geo.loc.to_physical_precise_round(scale).to_logical(scale);
++
++        Some((&self.workspaces[self.special_idx()], geo, progress))
++    }
++
++    /// Closes the hidden scratchpad workspace, going back to the workspace under it.
++    pub fn close_special(&mut self) {
++        if !self.is_special_open() {
++            return;
++        }
++
++        let idx = self.special_return_idx().unwrap_or(self.last_idx());
++        self.special_return = None;
++        self.active_workspace_idx = idx;
++        self.start_special_anim(0.);
++        if self.workspace_switch.is_none() {
++            self.clean_up_workspaces();
++        }
++    }
++
++    pub fn toggle_special(&mut self) {
++        if self.is_special_open() {
++            self.close_special();
++        } else {
++            self.open_special();
+         }
+     }
+ 
+@@ -427,7 +592,8 @@ impl<W: LayoutElement> Monitor<W> {
+     }
+ 
+     pub fn add_workspace_bottom(&mut self) {
+-        self.add_workspace_at(self.workspaces.len());
++        // Right before the scratchpad, which always stays last.
++        self.add_workspace_at(self.special_idx());
+     }
+ 
+     pub fn activate_workspace(&mut self, idx: usize) {
+@@ -439,6 +605,18 @@ impl<W: LayoutElement> Monitor<W> {
+         idx: usize,
+         config: Option<niri_config::Animation>,
+     ) {
++        // Activating the scratchpad opens it on top; activating anything else closes it first.
++        if idx == self.special_idx() {
++            self.open_special();
++            return;
++        }
++        if self.is_special_open() {
++            let return_idx = self.special_return_idx().unwrap_or(idx);
++            self.special_return = None;
++            self.active_workspace_idx = return_idx;
++            self.start_special_anim(0.);
++        }
++
+         // FIXME: also compute and use current velocity.
+         let current_idx = self.workspace_render_idx();
+ 
+@@ -544,7 +722,7 @@ impl<W: LayoutElement> Monitor<W> {
+             workspace.original_output = OutputId::new(&self.output);
+         }
+ 
+-        if workspace_idx == self.workspaces.len() - 1 {
++        if workspace_idx == self.last_idx() {
+             self.add_workspace_bottom();
+         }
+         if self.options.layout.empty_workspace_above_first && workspace_idx == 0 {
+@@ -580,7 +758,7 @@ impl<W: LayoutElement> Monitor<W> {
+             workspace.original_output = OutputId::new(&self.output);
+         }
+ 
+-        if workspace_idx == self.workspaces.len() - 1 {
++        if workspace_idx == self.last_idx() {
+             // Insert a new empty workspace.
+             self.add_workspace_bottom();
+         }
+@@ -630,8 +808,9 @@ impl<W: LayoutElement> Monitor<W> {
+         } else {
+             0
+         };
+-        for idx in (range_start..self.workspaces.len() - 1).rev() {
+-            if self.active_workspace_idx == idx {
++        let return_idx = self.special_return_idx();
++        for idx in (range_start..self.last_idx()).rev() {
++            if self.active_workspace_idx == idx || return_idx == Some(idx) {
+                 continue;
+             }
+ 
+@@ -645,11 +824,16 @@ impl<W: LayoutElement> Monitor<W> {
+ 
+         // Special case handling when empty_workspace_above_first is set and all workspaces
+         // are empty.
+-        if self.options.layout.empty_workspace_above_first && self.workspaces.len() == 2 {
++        if self.options.layout.empty_workspace_above_first && self.regular_len() == 2 {
+             assert!(!self.workspaces[0].has_windows_or_name());
+             assert!(!self.workspaces[1].has_windows_or_name());
+             self.workspaces.remove(1);
+-            self.active_workspace_idx = 0;
++            if self.is_special_open() {
++                self.special_return = Some(self.workspaces[0].id());
++                self.active_workspace_idx = self.special_idx();
++            } else {
++                self.active_workspace_idx = 0;
++            }
+         }
+     }
+ 
+@@ -668,7 +852,10 @@ impl<W: LayoutElement> Monitor<W> {
+     }
+ 
+     pub fn remove_workspace_by_idx(&mut self, mut idx: usize) -> Workspace<W> {
+-        if idx == self.workspaces.len() - 1 {
++        assert!(idx != self.special_idx(), "cannot remove the scratchpad workspace");
++        self.close_special();
++
++        if idx == self.last_idx() {
+             self.add_workspace_bottom();
+         }
+         if self.options.layout.empty_workspace_above_first && idx == 0 {
+@@ -696,9 +883,9 @@ impl<W: LayoutElement> Monitor<W> {
+         ws.set_output(Some(self.output.clone()));
+         ws.update_config(self.options.clone());
+ 
+-        // Don't insert past the last empty workspace.
+-        if idx == self.workspaces.len() {
+-            idx -= 1;
++        // Don't insert past the last empty workspace (or the scratchpad after it).
++        if idx > self.last_idx() {
++            idx = self.last_idx();
+         }
+         if idx == 0 && self.options.layout.empty_workspace_above_first {
+             // Insert a new empty workspace on top to prepare for insertion of new workspace.
+@@ -729,15 +916,23 @@ impl<W: LayoutElement> Monitor<W> {
+         for ws in &mut workspaces {
+             ws.set_output(Some(self.output.clone()));
+             ws.update_config(self.options.clone());
++            // Another monitor's scratchpad becomes a regular workspace here.
++            ws.is_special = false;
+         }
++        workspaces.retain(|ws| ws.has_windows_or_name());
+ 
+-        let empty_was_focused = self.active_workspace_idx == self.workspaces.len() - 1;
++        let empty_was_focused = self.base_workspace_idx() == self.last_idx();
+ 
+         // Push the workspaces from the removed monitor in the end, right before the
+-        // last, empty, workspace.
+-        let empty = self.workspaces.remove(self.workspaces.len() - 1);
++        // last, empty, workspace (and the scratchpad after it).
++        let special = self.workspaces.pop().unwrap();
++        let empty = self.workspaces.pop().unwrap();
+         self.workspaces.extend(workspaces);
+         self.workspaces.push(empty);
++        self.workspaces.push(special);
++        if self.is_special_open() {
++            self.active_workspace_idx = self.special_idx();
++        }
+ 
+         // If empty_workspace_above_first is set and the first workspace is now no longer empty,
+         // add a new empty workspace on top.
+@@ -749,7 +944,11 @@ impl<W: LayoutElement> Monitor<W> {
+ 
+         // If the empty workspace was focused on the primary monitor, keep it focused.
+         if empty_was_focused {
+-            self.active_workspace_idx = self.workspaces.len() - 1;
++            if self.is_special_open() {
++                self.special_return = Some(self.workspaces[self.last_idx()].id());
++            } else {
++                self.active_workspace_idx = self.last_idx();
++            }
+         }
+ 
+         // FIXME: if we're adding workspaces to currently invisible positions
+@@ -783,6 +982,11 @@ impl<W: LayoutElement> Monitor<W> {
+     }
+ 
+     pub fn move_to_workspace_up(&mut self, focus: bool) {
++        // The scratchpad has no workspace above or below it.
++        if self.is_special_open() {
++            return;
++        }
++
+         let source_workspace_idx = self.active_workspace_idx;
+ 
+         let new_idx = source_workspace_idx.saturating_sub(1);
+@@ -817,9 +1021,14 @@ impl<W: LayoutElement> Monitor<W> {
+     }
+ 
+     pub fn move_to_workspace_down(&mut self, focus: bool) {
++        // The scratchpad has no workspace above or below it.
++        if self.is_special_open() {
++            return;
++        }
++
+         let source_workspace_idx = self.active_workspace_idx;
+ 
+-        let new_idx = min(source_workspace_idx + 1, self.workspaces.len() - 1);
++        let new_idx = min(source_workspace_idx + 1, self.last_idx());
+         if new_idx == source_workspace_idx {
+             return;
+         }
+@@ -865,7 +1074,7 @@ impl<W: LayoutElement> Monitor<W> {
+             self.active_workspace_idx
+         };
+ 
+-        let new_idx = min(idx, self.workspaces.len() - 1);
++        let new_idx = min(idx, self.last_idx());
+         if new_idx == source_workspace_idx {
+             return;
+         }
+@@ -908,6 +1117,11 @@ impl<W: LayoutElement> Monitor<W> {
+     }
+ 
+     pub fn move_column_to_workspace_up(&mut self, activate: bool) {
++        // The scratchpad has no workspace above or below it.
++        if self.is_special_open() {
++            return;
++        }
++
+         let source_workspace_idx = self.active_workspace_idx;
+ 
+         let new_idx = source_workspace_idx.saturating_sub(1);
+@@ -929,9 +1143,14 @@ impl<W: LayoutElement> Monitor<W> {
+     }
+ 
+     pub fn move_column_to_workspace_down(&mut self, activate: bool) {
++        // The scratchpad has no workspace above or below it.
++        if self.is_special_open() {
++            return;
++        }
++
+         let source_workspace_idx = self.active_workspace_idx;
+ 
+-        let new_idx = min(source_workspace_idx + 1, self.workspaces.len() - 1);
++        let new_idx = min(source_workspace_idx + 1, self.last_idx());
+         if new_idx == source_workspace_idx {
+             return;
+         }
+@@ -952,7 +1171,7 @@ impl<W: LayoutElement> Monitor<W> {
+     pub fn move_column_to_workspace(&mut self, idx: usize, activate: bool) {
+         let source_workspace_idx = self.active_workspace_idx;
+ 
+-        let new_idx = min(idx, self.workspaces.len() - 1);
++        let new_idx = min(idx, self.last_idx());
+         if new_idx == source_workspace_idx {
+             return;
+         }
+@@ -981,9 +1200,9 @@ impl<W: LayoutElement> Monitor<W> {
+             Some(WorkspaceSwitch::Gesture(gesture)) if gesture.dnd_last_event_time.is_some() => {
+                 let current = gesture.current_idx;
+                 let new = current.ceil() - 1.;
+-                new.clamp(0., (self.workspaces.len() - 1) as f64) as usize
++                new.clamp(0., self.last_idx() as f64) as usize
+             }
+-            _ => self.active_workspace_idx.saturating_sub(1),
++            _ => self.base_workspace_idx().saturating_sub(1),
+         };
+ 
+         self.activate_workspace(new_idx);
+@@ -995,9 +1214,9 @@ impl<W: LayoutElement> Monitor<W> {
+             Some(WorkspaceSwitch::Gesture(gesture)) if gesture.dnd_last_event_time.is_some() => {
+                 let current = gesture.current_idx;
+                 let new = current.floor() + 1.;
+-                new.clamp(0., (self.workspaces.len() - 1) as f64) as usize
++                new.clamp(0., self.last_idx() as f64) as usize
+             }
+-            _ => min(self.active_workspace_idx + 1, self.workspaces.len() - 1),
++            _ => min(self.base_workspace_idx() + 1, self.last_idx()),
+         };
+ 
+         self.activate_workspace(new_idx);
+@@ -1009,13 +1228,13 @@ impl<W: LayoutElement> Monitor<W> {
+     }
+ 
+     pub fn switch_workspace(&mut self, idx: usize) {
+-        self.activate_workspace(min(idx, self.workspaces.len() - 1));
++        self.activate_workspace(min(idx, self.last_idx()));
+     }
+ 
+     pub fn switch_workspace_auto_back_and_forth(&mut self, idx: usize) {
+-        let idx = min(idx, self.workspaces.len() - 1);
++        let idx = min(idx, self.last_idx());
+ 
+-        if idx == self.active_workspace_idx {
++        if idx == self.base_workspace_idx() {
+             if let Some(prev_idx) = self.previous_workspace_idx() {
+                 self.switch_workspace(prev_idx);
+             }
+@@ -1069,6 +1288,10 @@ impl<W: LayoutElement> Monitor<W> {
+             None => (),
+         }
+ 
++        if self.special_anim.as_ref().is_some_and(|anim| anim.is_done()) {
++            self.special_anim = None;
++        }
++
+         for ws in &mut self.workspaces {
+             ws.advance_animations();
+         }
+@@ -1078,11 +1301,13 @@ impl<W: LayoutElement> Monitor<W> {
+         self.workspace_switch
+             .as_ref()
+             .is_some_and(|s| s.is_animation_ongoing())
++            || self.special_anim.is_some()
+             || self.workspaces.iter().any(|ws| ws.are_animations_ongoing())
+     }
+ 
+     pub fn are_transitions_ongoing(&self) -> bool {
+         self.workspace_switch.is_some()
++            || self.special_anim.is_some()
+             || self
+                 .workspaces
+                 .iter()
+@@ -1104,6 +1329,11 @@ impl<W: LayoutElement> Monitor<W> {
+             }
+         }
+ 
++        if self.special_visual().is_some() {
++            let idx = self.special_idx();
++            self.workspaces[idx].update_render_elements(is_active);
++        }
++
+         self.insert_hint_render_loc = None;
+         if let Some(hint) = &self.insert_hint {
+             match hint.workspace {
+@@ -1189,11 +1419,14 @@ impl<W: LayoutElement> Monitor<W> {
+ 
+         if self.options.layout.empty_workspace_above_first
+             != options.layout.empty_workspace_above_first
+-            && self.workspaces.len() > 1
++            && self.regular_len() > 1
+         {
+             if options.layout.empty_workspace_above_first {
+                 self.add_workspace_top();
+-            } else if self.workspace_switch.is_none() && self.active_workspace_idx != 0 {
++            } else if self.workspace_switch.is_none()
++                && self.active_workspace_idx != 0
++                && self.special_return != Some(self.workspaces[0].id())
++            {
+                 self.workspaces.remove(0);
+                 self.active_workspace_idx = self.active_workspace_idx.saturating_sub(1);
+             }
+@@ -1233,6 +1466,7 @@ impl<W: LayoutElement> Monitor<W> {
+         self.scale = self.output.current_scale();
+         self.view_size = output_size(&self.output);
+         self.working_area = compute_working_area(&self.output);
++        self.special_dim.resize(self.view_size);
+ 
+         for ws in &mut self.workspaces {
+             ws.update_output_size();
+@@ -1240,14 +1474,18 @@ impl<W: LayoutElement> Monitor<W> {
+     }
+ 
+     pub fn move_workspace_down(&mut self) {
+-        let mut new_idx = min(self.active_workspace_idx + 1, self.workspaces.len() - 1);
++        if self.is_special_open() {
++            return;
++        }
++
++        let mut new_idx = min(self.active_workspace_idx + 1, self.last_idx());
+         if new_idx == self.active_workspace_idx {
+             return;
+         }
+ 
+         self.workspaces.swap(self.active_workspace_idx, new_idx);
+ 
+-        if new_idx == self.workspaces.len() - 1 {
++        if new_idx == self.last_idx() {
+             // Insert a new empty workspace.
+             self.add_workspace_bottom();
+         }
+@@ -1266,6 +1504,10 @@ impl<W: LayoutElement> Monitor<W> {
+     }
+ 
+     pub fn move_workspace_up(&mut self) {
++        if self.is_special_open() {
++            return;
++        }
++
+         let mut new_idx = self.active_workspace_idx.saturating_sub(1);
+         if new_idx == self.active_workspace_idx {
+             return;
+@@ -1273,7 +1515,7 @@ impl<W: LayoutElement> Monitor<W> {
+ 
+         self.workspaces.swap(self.active_workspace_idx, new_idx);
+ 
+-        if self.active_workspace_idx == self.workspaces.len() - 1 {
++        if self.active_workspace_idx == self.last_idx() {
+             // Insert a new empty workspace.
+             self.add_workspace_bottom();
+         }
+@@ -1292,11 +1534,12 @@ impl<W: LayoutElement> Monitor<W> {
+     }
+ 
+     pub fn move_workspace_to_idx(&mut self, old_idx: usize, new_idx: usize) {
+-        if self.workspaces.len() <= old_idx {
++        if self.regular_len() <= old_idx {
+             return;
+         }
++        self.close_special();
+ 
+-        let mut new_idx = new_idx.clamp(0, self.workspaces.len() - 1);
++        let mut new_idx = new_idx.clamp(0, self.last_idx());
+         if old_idx == new_idx {
+             return;
+         }
+@@ -1305,7 +1548,7 @@ impl<W: LayoutElement> Monitor<W> {
+         self.workspaces.insert(new_idx, ws);
+ 
+         if new_idx > old_idx {
+-            if new_idx == self.workspaces.len() - 1 {
++            if new_idx == self.last_idx() {
+                 // Insert a new empty workspace.
+                 self.add_workspace_bottom();
+             }
+@@ -1315,7 +1558,7 @@ impl<W: LayoutElement> Monitor<W> {
+                 new_idx += 1;
+             }
+         } else {
+-            if old_idx == self.workspaces.len() - 1 {
++            if old_idx == self.last_idx() {
+                 // Insert a new empty workspace.
+                 self.add_workspace_bottom();
+             }
+@@ -1467,7 +1710,7 @@ impl<W: LayoutElement> Monitor<W> {
+         if let Some(switch) = &self.workspace_switch {
+             switch.current_idx()
+         } else {
+-            self.active_workspace_idx as f64
++            self.base_workspace_idx() as f64
+         }
+     }
+ 
+@@ -1509,10 +1752,19 @@ impl<W: LayoutElement> Monitor<W> {
+ 
+         let geo = self.workspaces_render_geo();
+         zip(self.workspaces.iter(), geo)
++            // The scratchpad is never part of the workspace strip.
++            .filter(|(ws, _geo)| !ws.is_special)
+             // Cull out workspaces outside the output.
+             .filter(move |(_ws, geo)| geo.intersection(output_geo).is_some())
+     }
+ 
++    /// The open scratchpad workspace and its geometry: it covers the workspace under it.
++    pub fn special_with_render_geo(&self) -> Option<(&Workspace<W>, Rectangle<f64, Logical>)> {
++        let return_idx = self.special_return_idx()?;
++        let geo = self.workspaces_render_geo().nth(return_idx)?;
++        Some((&self.workspaces[self.special_idx()], geo))
++    }
++
+     pub fn workspaces_with_render_geo_idx(
+         &self,
+     ) -> impl Iterator<Item = ((usize, &Workspace<W>), Rectangle<f64, Logical>)> {
+@@ -1520,6 +1772,7 @@ impl<W: LayoutElement> Monitor<W> {
+ 
+         let geo = self.workspaces_render_geo();
+         zip(self.workspaces.iter().enumerate(), geo)
++            .filter(|((_idx, ws), _geo)| !ws.is_special)
+             // Cull out workspaces outside the output.
+             .filter(move |(_ws, geo)| geo.intersection(output_geo).is_some())
+     }
+@@ -1532,6 +1785,7 @@ impl<W: LayoutElement> Monitor<W> {
+ 
+         let geo = self.workspaces_render_geo();
+         zip(self.workspaces.iter_mut(), geo)
++            .filter(|(ws, _geo)| !ws.is_special)
+             // Cull out workspaces outside the output.
+             .filter(move |(_ws, geo)| !cull || geo.intersection(output_geo).is_some())
+     }
+@@ -1540,6 +1794,10 @@ impl<W: LayoutElement> Monitor<W> {
+         &self,
+         pos_within_output: Point<f64, Logical>,
+     ) -> Option<(&Workspace<W>, Rectangle<f64, Logical>)> {
++        if let Some((ws, geo)) = self.special_with_render_geo() {
++            return Some((ws, geo));
++        }
++
+         let (ws, geo) = self.workspaces_with_render_geo().find_map(|(ws, geo)| {
+             // Extend width to entire output.
+             let loc = Point::from((0., geo.loc.y));
+@@ -1555,6 +1813,10 @@ impl<W: LayoutElement> Monitor<W> {
+         &self,
+         pos_within_output: Point<f64, Logical>,
+     ) -> Option<&Workspace<W>> {
++        if let Some((ws, geo)) = self.special_with_render_geo() {
++            return geo.contains(pos_within_output).then_some(ws);
++        }
++
+         self.workspaces_with_render_geo()
+             .find_map(|(ws, geo)| geo.contains(pos_within_output).then_some(ws))
+     }
+@@ -1588,6 +1850,11 @@ impl<W: LayoutElement> Monitor<W> {
+         &self,
+         pos_within_output: Point<f64, Logical>,
+     ) -> (InsertWorkspace, Rectangle<f64, Logical>) {
++        // While the scratchpad is open, drags and drops stay inside it.
++        if let Some((ws, geo)) = self.special_with_render_geo() {
++            return (InsertWorkspace::Existing(ws.id()), geo);
++        }
++
+         let mut iter = self.workspaces_with_render_geo_idx();
+ 
+         let dummy = Rectangle::default();
+@@ -1720,6 +1987,30 @@ impl<W: LayoutElement> Monitor<W> {
+             )
+         };
+ 
++        if let Some((ws, geo, progress)) = self.special_visual() {
++            let mut push_special = |elem| {
++                let elem = CropRenderElement::from_element(elem, scale, crop_bounds);
++                if let Some(elem) = elem {
++                    let elem = MonitorInnerRenderElement::from(elem);
++                    push(scale_relocate(geo, elem));
++                }
++            };
++            let xray_pos = XrayPos::new(geo.loc, zoom);
++            ws.render_floating(ctx.r(), xray_pos, focus_ring, &mut push_special);
++            ws.render_scrolling(ctx.r(), xray_pos, focus_ring, &mut push_special);
++
++            let dim = SolidColorRenderElement::from_buffer(
++                &self.special_dim,
++                Point::from((0., 0.)),
++                progress.clamp(0., 1.) as f32,
++                Kind::Unspecified,
++            );
++            push(scale_relocate(
++                Rectangle::from_size(self.view_size),
++                MonitorInnerRenderElement::SolidColor(dim),
++            ));
++        }
++
+         for (ws, geo) in self.workspaces_with_render_geo() {
+             // Macro instead of closure because ws and insert hint have different elem types.
+             macro_rules! push {
+@@ -1780,6 +2071,8 @@ impl<W: LayoutElement> Monitor<W> {
+     }
+ 
+     pub fn workspace_switch_gesture_begin(&mut self, is_touchpad: bool) {
++        self.close_special();
++
+         let center_idx = self.active_workspace_idx;
+         let current_idx = self.workspace_render_idx();
+ 
+@@ -1869,7 +2162,7 @@ impl<W: LayoutElement> Monitor<W> {
+ 
+         let pos = gesture.tracker.pos() / total_height;
+ 
+-        let (min, max) = gesture.min_max(self.workspaces.len());
++        let (min, max) = gesture.min_max(self.workspaces.len() - 1);
+         let new_idx = gesture.start_idx + pos;
+         let new_idx = rubber_band.clamp(min, max, new_idx);
+ 
+@@ -1956,7 +2249,7 @@ impl<W: LayoutElement> Monitor<W> {
+         let pos = gesture.tracker.pos() / total_height;
+         let unclamped = gesture.start_idx + pos;
+ 
+-        let (min, max) = gesture.min_max(self.workspaces.len());
++        let (min, max) = gesture.min_max(self.workspaces.len() - 1);
+         let clamped = unclamped.clamp(min, max);
+ 
+         // Make sure that DnD scrolling too much outside the min/max does not "build up".
+@@ -1999,7 +2292,7 @@ impl<W: LayoutElement> Monitor<W> {
+         let current_pos = gesture.tracker.pos() / total_height;
+         let pos = gesture.tracker.projected_end_pos() / total_height;
+ 
+-        let (min, max) = gesture.min_max(self.workspaces.len());
++        let (min, max) = gesture.min_max(self.workspaces.len() - 1);
+         let new_idx = gesture.start_idx + pos;
+ 
+         let new_idx = new_idx.clamp(min, max);
+@@ -2076,8 +2369,41 @@ impl<W: LayoutElement> Monitor<W> {
+             assert!(after_idx < self.workspaces.len());
+         }
+ 
++        assert!(self.workspaces.len() >= 2, "monitor must have a scratchpad");
+         assert!(
+-            !self.workspaces.last().unwrap().has_windows(),
++            self.workspaces.last().unwrap().is_special,
++            "the scratchpad must be the last workspace"
++        );
++        assert!(
++            self.workspaces.last().unwrap().name.is_none(),
++            "the scratchpad must be unnamed"
++        );
++        assert_eq!(
++            self.workspaces.iter().filter(|ws| ws.is_special).count(),
++            1,
++            "monitor must have exactly one scratchpad"
++        );
++        if let Some(id) = self.special_return {
++            assert_eq!(
++                self.active_workspace_idx,
++                self.special_idx(),
++                "an open scratchpad must be active"
++            );
++            let idx = self.workspaces.iter().position(|ws| ws.id() == id);
++            assert!(
++                idx.is_some_and(|idx| idx < self.special_idx()),
++                "the workspace under the open scratchpad must exist"
++            );
++            assert!(self.workspace_switch.is_none(), "no switch while the scratchpad is open");
++        } else {
++            assert!(
++                self.active_workspace_idx < self.special_idx(),
++                "a closed scratchpad cannot be active"
++            );
++        }
++
++        assert!(
++            !self.workspaces[self.last_idx()].has_windows(),
+             "monitor must have an empty workspace in the end"
+         );
+         if self.options.layout.empty_workspace_above_first {
+@@ -2088,7 +2414,7 @@ impl<W: LayoutElement> Monitor<W> {
+         }
+ 
+         assert!(
+-            self.workspaces.last().unwrap().name.is_none(),
++            self.workspaces[self.last_idx()].name.is_none(),
+             "monitor must have an unnamed workspace in the end"
+         );
+         if self.options.layout.empty_workspace_above_first {
+@@ -2100,7 +2426,7 @@ impl<W: LayoutElement> Monitor<W> {
+ 
+         if self.options.layout.empty_workspace_above_first {
+             assert!(
+-                self.workspaces.len() != 2,
++                self.regular_len() != 2,
+                 "if empty_workspace_above_first is set there must be just 1 or 3+ workspaces"
+             )
+         }
+@@ -2120,10 +2446,10 @@ impl<W: LayoutElement> Monitor<W> {
+                 .enumerate()
+                 .skip(pre_skip)
+                 .rev()
+-                // skip last
+-                .skip(1)
++                // skip the scratchpad and the last empty workspace
++                .skip(2)
+             {
+-                if idx != self.active_workspace_idx {
++                if idx != self.active_workspace_idx && Some(ws.id()) != self.special_return {
+                     assert!(
+                         ws.has_windows_or_name(),
+                         "non-active workspace can't be empty and unnamed except the last one"
+diff --git a/src/layout/tests.rs b/src/layout/tests.rs
+index 31265dd9..182cdf34 100644
+--- a/src/layout/tests.rs
++++ b/src/layout/tests.rs
+@@ -482,6 +482,7 @@ enum Op {
+     FocusWindowOrWorkspaceDown,
+     FocusWindowOrWorkspaceUp,
+     FocusWindow(#[proptest(strategy = "1..=5usize")] usize),
++    FocusWindowWithoutRaising(#[proptest(strategy = "1..=5usize")] usize),
+     FocusWindowInColumn(#[proptest(strategy = "1..=5u8")] u8),
+     FocusWindowTop,
+     FocusWindowBottom,
+@@ -617,6 +618,11 @@ enum Op {
+         #[proptest(strategy = "proptest::option::of(1..=5usize)")]
+         id: Option<usize>,
+     },
++    MoveWindowToScratchpad {
++        #[proptest(strategy = "proptest::option::of(1..=5usize)")]
++        id: Option<usize>,
++    },
++    ToggleScratchpad,
+     SetWindowFloating {
+         #[proptest(strategy = "proptest::option::of(1..=5usize)")]
+         id: Option<usize>,
+@@ -1130,6 +1136,7 @@ impl Op {
+             Op::FocusWindowOrWorkspaceDown => layout.focus_window_or_workspace_down(),
+             Op::FocusWindowOrWorkspaceUp => layout.focus_window_or_workspace_up(),
+             Op::FocusWindow(id) => layout.activate_window(&id),
++            Op::FocusWindowWithoutRaising(id) => layout.activate_window_without_raising(&id),
+             Op::FocusWindowInColumn(index) => layout.focus_window_in_column(index),
+             Op::FocusWindowTop => layout.focus_window_top(),
+             Op::FocusWindowBottom => layout.focus_window_bottom(),
+@@ -1347,6 +1354,11 @@ impl Op {
+                 layout.reset_window_height(id.as_ref());
+             }
+             Op::ExpandColumnToAvailableWidth => layout.expand_column_to_available_width(),
++            Op::MoveWindowToScratchpad { id } => {
++                let id = id.filter(|id| layout.has_window(id));
++                layout.move_window_to_scratchpad(id.as_ref());
++            }
++            Op::ToggleScratchpad => layout.toggle_scratchpad(),
+             Op::ToggleWindowFloating { id } => {
+                 let id = id.filter(|id| layout.has_window(id));
+                 layout.toggle_window_floating(id.as_ref());
+@@ -2271,11 +2283,12 @@ fn move_workspace_to_output() {
+         unreachable!()
+     };
+ 
++    // Every monitor also has its hidden scratchpad workspace last.
+     assert_eq!(active_monitor_idx, 1);
+-    assert_eq!(monitors[0].workspaces.len(), 1);
++    assert_eq!(monitors[0].workspaces.len(), 2);
+     assert!(!monitors[0].workspaces[0].has_windows());
+     assert_eq!(monitors[1].active_workspace_idx, 0);
+-    assert_eq!(monitors[1].workspaces.len(), 2);
++    assert_eq!(monitors[1].workspaces.len(), 3);
+     assert!(monitors[1].workspaces[0].has_windows());
+ }
+ 
+@@ -3310,7 +3323,8 @@ fn move_workspace_to_same_monitor_doesnt_reorder() {
+         .workspaces()
+         .map(|(_, _, ws)| ws.windows().count())
+         .collect();
+-    assert_eq!(counts, &[1, 2, 0]);
++    // The last one is the (empty) hidden scratchpad workspace.
++    assert_eq!(counts, &[1, 2, 0, 0]);
+ }
+ 
+ #[test]
+@@ -3929,3 +3943,248 @@ proptest! {
+         check_ops_with_options(options, ops);
+     }
+ }
++
++
++fn scratchpad_mon(layout: &Layout<TestWindow>) -> &Monitor<TestWindow> {
++    let MonitorSet::Normal {
++        monitors,
++        active_monitor_idx,
++        ..
++    } = &layout.monitor_set
++    else {
++        unreachable!()
++    };
++    &monitors[*active_monitor_idx]
++}
++
++fn in_scratchpad(layout: &Layout<TestWindow>, id: usize) -> bool {
++    let mon = scratchpad_mon(layout);
++    mon.workspaces[mon.special_idx()].has_window(&id)
++}
++
++fn listed_workspace_count(layout: &Layout<TestWindow>) -> usize {
++    layout
++        .workspaces()
++        .filter(|(_, _, ws)| !ws.is_special())
++        .count()
++}
++
++#[test]
++fn scratchpad_hide_adds_no_listed_workspace() {
++    let ops = [
++        Op::AddOutput(1),
++        Op::AddWindow {
++            params: TestWindowParams::new(0),
++        },
++        Op::AddWindow {
++            params: TestWindowParams::new(1),
++        },
++    ];
++    let mut layout = check_ops(ops);
++    let listed = listed_workspace_count(&layout);
++
++    check_ops_on_layout(&mut layout, [Op::MoveWindowToScratchpad { id: None }]);
++
++    assert!(in_scratchpad(&layout, 1));
++    assert!(!scratchpad_mon(&layout).is_special_open());
++    assert_eq!(listed_workspace_count(&layout), listed);
++    assert_eq!(layout.focus().map(|w| *w.id()), Some(0));
++}
++
++#[test]
++fn scratchpad_works_like_a_normal_workspace_while_open() {
++    // The reported problem: inside the open scratchpad, moving windows around and toggling
++    // floating (Super+A) must keep them in the scratchpad, and Super+X must still close it.
++    let ops = [
++        Op::AddOutput(1),
++        Op::AddWindow {
++            params: TestWindowParams::new(0),
++        },
++        Op::AddWindow {
++            params: TestWindowParams::new(1),
++        },
++        Op::MoveWindowToScratchpad { id: Some(1) },
++        Op::ToggleScratchpad,
++        // A new window opens inside the open scratchpad.
++        Op::AddWindow {
++            params: TestWindowParams::new(2),
++        },
++        Op::MoveColumnLeft,
++        Op::FocusColumnRight,
++        Op::ToggleWindowFloating { id: None },
++        Op::ToggleWindowFloating { id: None },
++        Op::ConsumeOrExpelWindowLeft { id: None },
++    ];
++    let mut layout = check_ops(ops);
++
++    let mon = scratchpad_mon(&layout);
++    assert!(mon.is_special_open());
++    assert_eq!(mon.active_workspace_idx, mon.special_idx());
++    assert!(in_scratchpad(&layout, 1));
++    assert!(in_scratchpad(&layout, 2));
++    let focused = layout.focus().map(|w| *w.id()).unwrap();
++    assert!(focused == 1 || focused == 2);
++
++    // Super+X again closes it; the windows stay hidden.
++    check_ops_on_layout(&mut layout, [Op::ToggleScratchpad]);
++    let mon = scratchpad_mon(&layout);
++    assert!(!mon.is_special_open());
++    assert!(in_scratchpad(&layout, 1));
++    assert!(in_scratchpad(&layout, 2));
++    assert_eq!(layout.focus().map(|w| *w.id()), Some(0));
++
++    // And opens it again.
++    check_ops_on_layout(&mut layout, [Op::ToggleScratchpad]);
++    assert!(scratchpad_mon(&layout).is_special_open());
++}
++
++#[test]
++fn scratchpad_closes_on_workspace_navigation() {
++    let ops = [
++        Op::AddOutput(1),
++        Op::AddWindow {
++            params: TestWindowParams::new(0),
++        },
++        Op::FocusWorkspaceDown,
++        Op::AddWindow {
++            params: TestWindowParams::new(1),
++        },
++        Op::FocusWorkspaceUp,
++        Op::ToggleScratchpad,
++        Op::FocusWorkspaceDown,
++        Op::CompleteAnimations,
++    ];
++    let layout = check_ops(ops);
++    let mon = scratchpad_mon(&layout);
++    assert!(!mon.is_special_open());
++    // Relative to the workspace under the scratchpad (index 0), not to the scratchpad.
++    assert_eq!(mon.active_workspace_idx, 1);
++    assert_eq!(layout.focus().map(|w| *w.id()), Some(1));
++}
++
++#[test]
++fn scratchpad_window_moves_to_numbered_workspace() {
++    let ops = [
++        Op::AddOutput(1),
++        Op::AddWindow {
++            params: TestWindowParams::new(0),
++        },
++        Op::AddWindow {
++            params: TestWindowParams::new(1),
++        },
++        Op::MoveWindowToScratchpad { id: Some(1) },
++        Op::ToggleScratchpad,
++        Op::MoveWindowToWorkspace {
++            window_id: None,
++            workspace_idx: 0,
++        },
++    ];
++    let layout = check_ops(ops);
++    assert!(!in_scratchpad(&layout, 1));
++    let mon = scratchpad_mon(&layout);
++    assert!(mon.workspaces[0].has_window(&1));
++}
++
++#[test]
++fn scratchpad_send_back_from_inside() {
++    let ops = [
++        Op::AddOutput(1),
++        Op::AddWindow {
++            params: TestWindowParams::new(0),
++        },
++        Op::AddWindow {
++            params: TestWindowParams::new(1),
++        },
++        Op::MoveWindowToScratchpad { id: Some(1) },
++        Op::ToggleScratchpad,
++        Op::MoveWindowToScratchpad { id: None },
++    ];
++    let layout = check_ops(ops);
++    let mon = scratchpad_mon(&layout);
++    assert!(!in_scratchpad(&layout, 1));
++    assert!(mon.workspaces[0].has_window(&1));
++    // Still open, now empty.
++    assert!(mon.is_special_open());
++}
++
++#[test]
++fn scratchpad_closes_for_overview_and_survives_output_loss() {
++    let ops = [
++        Op::AddOutput(1),
++        Op::AddWindow {
++            params: TestWindowParams::new(0),
++        },
++        Op::AddWindow {
++            params: TestWindowParams::new(1),
++        },
++        Op::MoveWindowToScratchpad { id: Some(1) },
++        Op::ToggleScratchpad,
++        Op::ToggleOverview,
++    ];
++    let mut layout = check_ops(ops);
++    assert!(!scratchpad_mon(&layout).is_special_open());
++
++    check_ops_on_layout(
++        &mut layout,
++        [Op::ToggleOverview, Op::RemoveOutput(1), Op::AddOutput(1)],
++    );
++    assert!(in_scratchpad(&layout, 1), "hidden windows come back hidden");
++}
++
++#[test]
++fn scratchpad_open_and_close_animate() {
++    let ops = [
++        Op::AddOutput(1),
++        Op::AddWindow {
++            params: TestWindowParams::new(0),
++        },
++        Op::AddWindow {
++            params: TestWindowParams::new(1),
++        },
++        Op::MoveWindowToScratchpad { id: Some(1) },
++        Op::CompleteAnimations,
++        Op::ToggleScratchpad,
++    ];
++    let mut layout = check_ops(ops);
++    assert!(scratchpad_mon(&layout).are_animations_ongoing(), "opening animates");
++
++    check_ops_on_layout(&mut layout, [Op::CompleteAnimations]);
++    assert!(!scratchpad_mon(&layout).are_animations_ongoing());
++    assert!(scratchpad_mon(&layout).is_special_open());
++
++    check_ops_on_layout(&mut layout, [Op::ToggleScratchpad]);
++    let mon = scratchpad_mon(&layout);
++    assert!(!mon.is_special_open());
++    assert!(mon.are_animations_ongoing(), "closing animates");
++
++    check_ops_on_layout(&mut layout, [Op::CompleteAnimations]);
++    assert!(!scratchpad_mon(&layout).are_animations_ongoing());
++    assert!(in_scratchpad(&layout, 1));
++}
++
++#[test]
++fn scratchpad_focus_follows_mouse_stays_open() {
++    // Reported bug: moving focus between windows already inside the open scratchpad (as
++    // focus-follows-mouse does via activate_window_without_raising) must not close it.
++    let ops = [
++        Op::AddOutput(1),
++        Op::AddWindow {
++            params: TestWindowParams::new(0),
++        },
++        Op::AddWindow {
++            params: TestWindowParams::new(1),
++        },
++        Op::AddWindow {
++            params: TestWindowParams::new(2),
++        },
++        Op::MoveWindowToScratchpad { id: Some(1) },
++        Op::MoveWindowToScratchpad { id: Some(2) },
++        Op::ToggleScratchpad,
++        Op::CompleteAnimations,
++        Op::FocusWindowWithoutRaising(2),
++    ];
++    let layout = check_ops(ops);
++    let mon = scratchpad_mon(&layout);
++    assert!(mon.is_special_open(), "focus moving inside the scratchpad must not close it");
++    assert_eq!(layout.focus().map(|w| *w.id()), Some(2));
++}
+diff --git a/src/layout/workspace.rs b/src/layout/workspace.rs
+index 49548a83..a4c92452 100644
+--- a/src/layout/workspace.rs
++++ b/src/layout/workspace.rs
+@@ -53,6 +53,12 @@ pub struct Workspace<W: LayoutElement> {
+     /// Whether the floating layout is active instead of the scrolling layout.
+     floating_is_active: FloatingActive,
+ 
++    /// Whether this is the monitor's hidden scratchpad workspace.
++    ///
++    /// It always sits last on its monitor, after the empty workspace, and is skipped by
++    /// workspace navigation, rendering and workspace lists unless it is open.
++    pub(super) is_special: bool,
++
+     /// The original output of this workspace.
+     ///
+     /// Most of the time this will be the workspace's current output, however, after an output
+@@ -269,6 +275,7 @@ impl<W: LayoutElement> Workspace<W> {
+             base_options,
+             options,
+             name: config.map(|c| c.name.0),
++            is_special: false,
+             layout_config,
+             id: WorkspaceId::next(),
+         }
+@@ -333,6 +340,7 @@ impl<W: LayoutElement> Workspace<W> {
+             base_options,
+             options,
+             name: config.map(|c| c.name.0),
++            is_special: false,
+             layout_config,
+             id: WorkspaceId::next(),
+         }
+@@ -358,6 +366,11 @@ impl<W: LayoutElement> Workspace<W> {
+         self.has_windows() || self.name.is_some()
+     }
+ 
++    /// Whether this is a hidden scratchpad workspace.
++    pub fn is_special(&self) -> bool {
++        self.is_special
++    }
++
+     pub fn scale(&self) -> smithay::output::Scale {
+         self.scale
+     }
+diff --git a/src/protocols/ext_workspace.rs b/src/protocols/ext_workspace.rs
+index 3d97cc4f..99577a62 100644
+--- a/src/protocols/ext_workspace.rs
++++ b/src/protocols/ext_workspace.rs
+@@ -91,6 +91,10 @@ pub fn refresh(state: &mut State) {
+     // Remove workspaces that no longer exist (sending workspace_leave to workspace groups).
+     let mut seen_workspaces = HashMap::new();
+     for (mon, _, ws) in state.niri.layout.workspaces() {
++        // The hidden scratchpad workspaces are never listed.
++        if ws.is_special() {
++            continue;
++        }
+         let output = mon.map(|mon| mon.output());
+         seen_workspaces.insert(ws.id(), output);
+     }
+@@ -133,6 +137,9 @@ pub fn refresh(state: &mut State) {
+ 
+     // Update existing workspaces and create new ones.
+     for (mon, ws_idx, ws) in state.niri.layout.workspaces() {
++        if ws.is_special() {
++            continue;
++        }
+         changed |= refresh_workspace(protocol_state, mon, ws_idx, ws);
+     }
+ 
+@@ -264,7 +271,7 @@ fn refresh_workspace(
+     ws: &Workspace<Mapped>,
+ ) -> bool {
+     let mut state = ext_workspace_handle_v1::State::empty();
+-    if mon.is_some_and(|mon| mon.active_workspace_idx() == ws_idx) {
++    if mon.is_some_and(|mon| mon.base_workspace_idx() == ws_idx) {
+         state |= ext_workspace_handle_v1::State::Active;
+     }
+     if ws.is_urgent() {
+diff --git a/src/ui/mru.rs b/src/ui/mru.rs
+index d8ec6de1..1d872840 100644
+--- a/src/ui/mru.rs
++++ b/src/ui/mru.rs
+@@ -583,6 +583,10 @@ impl WindowMru {
+         let mut thumbnails = Vec::new();
+         for (mon, ws_idx, ws) in niri.layout.workspaces() {
+             let mon = mon.expect("an active output exists so all workspaces have a monitor");
++            // Apps in a closed scratchpad are hidden from the window switcher.
++            if ws.is_special() && !mon.is_special_open() {
++                continue;
++            }
+             let on_current_output = mon.output() == output;
+             let on_current_workspace = on_current_output && mon.active_workspace_idx() == ws_idx;
+ 
