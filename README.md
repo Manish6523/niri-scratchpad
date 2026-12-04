@@ -29,7 +29,11 @@ Also from a terminal: `niri msg action toggle-scratchpad` and
 
 ## Install (Arch Linux)
 
+Requires Arch Linux (or an Arch-based distro with `pacman`/`makepkg`) and niri already set up.
+
 ```bash
+git clone https://github.com/Manish6523/niri-scratchpad.git
+cd niri-scratchpad
 bash install.sh
 ```
 
@@ -37,8 +41,11 @@ bash install.sh
    `scratchpad.patch` (10–20 minutes; `makepkg` asks for sudo to install build tools).
 2. Installs it in place of `niri` (if Arch's `niri` is installed, pacman asks you to confirm
    removing it: answer `y`).
-3. Adds the two binds to `~/.config/niri/config.d/90-user-extra.kdl` (the file iNiR never
-   overwrites), checks them with `niri validate`, and restores the file if they fail.
+3. Adds the two binds, checked with `niri validate` (restoring the file unchanged if they fail),
+   to whichever config file you use:
+   - `~/.config/niri/config.d/90-user-extra.kdl` if it exists (iNiR's own file for user binds,
+     which it never overwrites), otherwise
+   - your main `~/.config/niri/config.kdl`.
 4. **Log out and back in** to start the new niri.
 
 Options: `--jobs N` (default 4; lower it if the build runs out of memory), `--run-tests`.
@@ -48,7 +55,6 @@ Go back to Arch's niri: `bash install.sh --uninstall`, then log out and back in.
 ## Good to know
 
 - **Updates:** `pacman -Syu` won't replace this build. A newer niri needs the patch updated first.
-- **Opening and closing are instant** (no animation yet).
 - **Several monitors:** each monitor has its own hidden workspace. If a monitor is unplugged, its
   hidden apps move to another monitor as a normal workspace; reconnecting doesn't hide them again.
 
@@ -58,4 +64,6 @@ Go back to Arch's niri: `bash install.sh --uninstall`, then log out and back in.
 - `PKGBUILD`: Arch's official niri recipe, renamed to `niri-scratchpad`, plus the patch
 - `scratchpad.patch`: the change to niri (layout, IPC, actions, tests)
 - `scratchpad-v1-floating.patch`: the earlier floating-windows version, kept for reference
-- `src/`: development checkout of niri 26.04 with the patch applied (not used by the installer)
+
+`install.sh` downloads niri's own source itself (via `PKGBUILD`) — no niri checkout is needed
+or included in this repo.

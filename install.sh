@@ -11,13 +11,15 @@
 # What it changes:
 #   - Builds the pacman package "niri-scratchpad" (niri 26.04 + scratchpad.patch) and installs
 #     it in place of "niri" (pacman asks you to confirm the swap).
-#   - Adds two binds to ~/.config/niri/config.d/90-user-extra.kdl (the file iNiR never
-#     overwrites), between "// NIRI-SCRATCHPAD BEGIN" and "// NIRI-SCRATCHPAD END".
+#   - Adds two binds between "// NIRI-SCRATCHPAD BEGIN" and "// NIRI-SCRATCHPAD END", to
+#     ~/.config/niri/config.d/90-user-extra.kdl if you use iNiR (the file it never overwrites),
+#     otherwise to your main ~/.config/niri/config.kdl.
 set -euo pipefail
 
 here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 niri_dir="${XDG_CONFIG_HOME:-$HOME/.config}/niri"
-user_kdl="$niri_dir/config.d/90-user-extra.kdl"
+inir_kdl="$niri_dir/config.d/90-user-extra.kdl"
+main_kdl="$niri_dir/config.kdl"
 build_dir="${XDG_CACHE_HOME:-$HOME/.cache}/niri-scratchpad-build"
 begin="// NIRI-SCRATCHPAD BEGIN"
 end="// NIRI-SCRATCHPAD END"
@@ -56,10 +58,16 @@ apply_config() {
 
 [ "$(id -u)" -ne 0 ] || die "Run this as your normal user, not root (it asks for sudo when needed)."
 command -v pacman >/dev/null && command -v makepkg >/dev/null || die "This installer is for Arch Linux (pacman + makepkg)."
-[ -f "$user_kdl" ] || die "Cannot find $user_kdl (is iNiR's niri config installed?)"
+if [ -f "$inir_kdl" ]; then
+    user_kdl="$inir_kdl"
+elif [ -f "$main_kdl" ]; then
+    user_kdl="$main_kdl"
+else
+    die "Cannot find $main_kdl (is niri installed and configured?)"
+fi
 
 if $uninstall; then
-    if grep -q "$begin" "$user_kdl"; then
+    if [ -f "$user_kdl" ] && grep -q "$begin" "$user_kdl"; then
         say "Removing the scratchpad binds"
         cp -p "$user_kdl" "$user_kdl.niri-scratchpad-backup"
         printf '%s\n' "$(strip_block "$user_kdl")" > "$user_kdl"
