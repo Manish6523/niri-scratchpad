@@ -1,6 +1,9 @@
 # niri with a hidden scratchpad (move-window-to-scratchpad / toggle-scratchpad).
 # Based on Arch Linux's official niri PKGBUILD (same version, files and flags),
 # plus scratchpad.patch. Installed by install.sh in this folder.
+#
+# Packaging changes for niri-scratchpad (C) 2026 Manish Sharma (@Manish6523).
+# niri itself is (C) Ivan Molodetskikh and the niri contributors, GPL-3.0-or-later.
 
 pkgname=niri-scratchpad
 _pkgname=niri

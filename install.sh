@@ -16,6 +16,9 @@
 #     otherwise to your main ~/.config/niri/config.kdl.
 set -euo pipefail
 
+# Copyright (C) 2026 Manish Sharma (@Manish6523)
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 niri_dir="${XDG_CONFIG_HOME:-$HOME/.config}/niri"
 inir_kdl="$niri_dir/config.d/90-user-extra.kdl"
