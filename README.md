@@ -4,6 +4,13 @@
 > [niri](https://github.com/niri-wm/niri) v26.04. It is **not** part of official niri and has not
 > been merged upstream.
 
+## Demonstration
+
+**[▶ Watch the demo video (MP4, 55 s, 1280×720)](https://github.com/Manish6523/niri-scratchpad/releases/download/v0.1.0/niri-scratchpad-demo-compressed.mp4)**
+
+A screen recording of niri v26.04 with this patch, using the hidden workspace with terminals. The
+video is attached to the [v0.1.0 release](https://github.com/Manish6523/niri-scratchpad/releases/tag/v0.1.0).
+
 ## Overview
 
 niri 26.04 with one extra, hidden workspace per monitor that opens **on top of** the workspace
@@ -14,10 +21,6 @@ It is implemented inside the compositor (not with an external script and ordinar
 so the hidden workspace never shows up in workspace lists, bars or workspace numbering. It is
 the feature requested upstream in
 [niri-wm/niri#845 "Scratch workspaces"](https://github.com/niri-wm/niri/issues/845).
-
-## Screenshots
-
-There are no screenshots or recordings yet.
 
 ## Features
 
