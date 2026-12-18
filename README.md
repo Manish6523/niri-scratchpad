@@ -1,7 +1,25 @@
-# niri-hidden: a hidden workspace for niri, like Hyprland's special workspace
+# niri-scratchpad: a hidden scratch workspace for niri
+
+> **Status: experimental (v0.1.0, pre-release).** This is an independent patch for
+> [niri](https://github.com/niri-wm/niri) v26.04. It is **not** part of official niri and has not
+> been merged upstream.
+
+## Overview
 
 niri 26.04 with one extra, hidden workspace per monitor that opens **on top of** the workspace
-you're on.
+you're on, like Hyprland's special workspace. Put a music player, a terminal or a volume mixer
+there and bring it up from anywhere with one key.
+
+It is implemented inside the compositor (not with an external script and ordinary workspaces),
+so the hidden workspace never shows up in workspace lists, bars or workspace numbering. It is
+the feature requested upstream in
+[niri-wm/niri#845 "Scratch workspaces"](https://github.com/niri-wm/niri/issues/845).
+
+## Screenshots
+
+There are no screenshots or recordings yet.
+
+## Features
 
 | Shortcut | Action | What happens |
 |---|---|---|
@@ -16,16 +34,40 @@ While it's open, the hidden workspace **is a normal niri workspace**:
 - Super+Shift+1/2/3 moves the app to that workspace (and closes the hidden one)
 
 Apps stay in it until you move them out. Whatever you do inside, Super+X opens and closes it.
+It slides in from the top using your `workspace-switch` animation settings.
 
 It stays hidden the rest of the time:
 
-- the bar (iNiR) shows only your own workspaces; while the hidden workspace is open, the bar keeps
-  highlighting the one underneath
+- bars (iNiR, or anything using niri IPC or the `ext-workspace` protocol) show only your own
+  workspaces; while the hidden workspace is open, they keep highlighting the one underneath
 - Super+1/2/3, Super+Up/Down, gestures and the overview never land on it; using them closes it first
-- `niri msg workspaces` doesn't list it; its apps are listed with no workspace
+- `niri msg workspaces` doesn't list it; its apps are listed with no workspace while it's open,
+  and not at all while it's closed (the same goes for the Alt+Tab window switcher)
 
-Also from a terminal: `niri msg action toggle-scratchpad` and
-`niri msg action move-window-to-scratchpad [--id N]`.
+## Architecture
+
+All changes are in `scratchpad.patch` (10 files of niri):
+
+- **Layout** (`src/layout/monitor.rs`, `mod.rs`, `workspace.rs`): every monitor gets one extra
+  `Workspace` flagged `is_special`, always kept last, after niri's usual empty workspace. Opening
+  it makes it the active workspace and remembers the workspace underneath
+  (`special_return`); closing it goes back. Workspace navigation, cleanup and numbering skip it.
+  It is drawn over the workspace underneath with a black layer at 45% opacity in between, and
+  its open/close animation reuses niri's `workspace-switch` animation config.
+- **Actions** (`niri-config`, `niri-ipc`, `src/input/mod.rs`): two new actions,
+  `toggle-scratchpad` and `move-window-to-scratchpad` (with optional `--id`), usable from key
+  binds and `niri msg action`.
+- **Hiding** (`src/ipc/server.rs`, `src/protocols/ext_workspace.rs`, `src/ui/mru.rs`): the
+  special workspace is filtered out of IPC workspace lists and events, the `ext-workspace`
+  protocol and the window switcher. "Active workspace" reported to clients is the one underneath.
+- **Monitors**: each monitor has its own hidden workspace. When one of several monitors is
+  unplugged, its hidden workspace's apps move to another monitor as a regular workspace. When the
+  only monitor goes away and comes back, its hidden workspace stays hidden.
+
+`scratchpad-v1-floating.patch` is an earlier, discarded design kept for reference: hidden windows
+were taken out of all workspaces and shown floating on the current workspace. Making such a window
+tiled released it from the scratchpad for good, so it never behaved like a real workspace. It is
+not installed. See [CHANGELOG.md](CHANGELOG.md).
 
 ## Install (Arch Linux)
 
@@ -50,13 +92,82 @@ bash install.sh
 
 Options: `--jobs N` (default 4; lower it if the build runs out of memory), `--run-tests`.
 
-Go back to Arch's niri: `bash install.sh --uninstall`, then log out and back in.
+### Uninstall
 
-## Good to know
+Go back to Arch's niri: `bash install.sh --uninstall`, then log out and back in. This removes the
+two binds and reinstalls Arch's official `niri` package.
 
-- **Updates:** `pacman -Syu` won't replace this build. A newer niri needs the patch updated first.
-- **Several monitors:** each monitor has its own hidden workspace. If a monitor is unplugged, its
-  hidden apps move to another monitor as a normal workspace; reconnecting doesn't hide them again.
+## Configuration and keybindings
+
+The installer adds these binds, between `// NIRI-SCRATCHPAD BEGIN` and `// NIRI-SCRATCHPAD END`:
+
+```kdl
+binds {
+    Mod+Alt+X hotkey-overlay-title="Send app to / from the hidden workspace" { move-window-to-scratchpad; }
+    Mod+X     hotkey-overlay-title="Show / hide the hidden workspace"        { toggle-scratchpad; }
+}
+```
+
+To use other keys, edit that block. The installer refuses to run if Super+X or Super+Alt+X is
+already bound elsewhere. There are no other settings: the dim opacity is fixed, and the animation
+follows `animations { workspace-switch { ... } }`.
+
+## IPC commands
+
+```bash
+niri msg action toggle-scratchpad
+niri msg action move-window-to-scratchpad            # focused window
+niri msg action move-window-to-scratchpad --id 42    # window by id (from `niri msg windows`)
+```
+
+## Known limitations
+
+- **Experimental.** It is installed and used on the author's own Arch Linux system; it has not
+  been tested more widely.
+- **niri v26.04 only.** The patch does not apply to niri's current main branch (it conflicts in
+  `src/layout/`). `pacman -Syu` won't replace this build, and a newer niri needs the patch updated
+  first.
+- **Arch Linux only.** The installer needs `pacman` and `makepkg`.
+- **One hidden workspace per monitor.** There are no named or multiple scratch workspaces.
+- **Several monitors:** if a monitor is unplugged while another is connected, its hidden apps move
+  to the other monitor as a normal workspace, and reconnecting doesn't hide them again.
+- **No IPC state:** nothing in `niri msg` reports whether the hidden workspace is open.
+- The help text of `niri msg action toggle-scratchpad --help` still describes the earlier floating
+  design ("Show all hidden scratchpad windows floating on the focused workspace"); the behaviour
+  is the one described here.
+- Toggling does nothing while a window is being dragged with the mouse.
+
+## Testing
+
+`scratchpad.patch` adds tests to niri's layout test suite (`src/layout/tests.rs`):
+
+- eight tests for the hidden workspace: it adds no listed workspace; it works like a normal
+  workspace while open; it closes on workspace navigation; windows move to numbered workspaces;
+  sending a window back from inside; the overview and output loss; open/close animation; and
+  focus-follows-mouse keeping it open
+- `ToggleScratchpad`, `MoveWindowToScratchpad` and `FocusWindowWithoutRaising` added to niri's
+  randomized (proptest) layout operations
+- two existing niri tests updated for the extra workspace each monitor now has
+
+To run niri's whole test suite, including these, while building: `bash install.sh --run-tests`.
+No test results are published in this repository.
+
+## Upstream status
+
+Not merged into niri. The upstream feature request is
+[niri-wm/niri#845](https://github.com/niri-wm/niri/issues/845). A different approach
+(configurable hidden workspaces) is in an open draft pull request,
+[niri-wm/niri#2997](https://github.com/niri-wm/niri/pull/2997). This patch has not been submitted
+upstream.
+
+## Authors and acknowledgements
+
+The compositor-level scratchpad implementation in this repository was developed by Manish Sharma
+([@Manish6523](https://github.com/Manish6523)) in December 2026.
+
+The project is based on upstream [niri](https://github.com/niri-wm/niri), created by Ivan
+Molodetskikh ([@YaLTeR](https://github.com/YaLTeR)), and builds upon the work of its contributors.
+`PKGBUILD` is based on Arch Linux's official niri package. See [AUTHORS.md](AUTHORS.md).
 
 ## Files
 
@@ -65,5 +176,10 @@ Go back to Arch's niri: `bash install.sh --uninstall`, then log out and back in.
 - `scratchpad.patch`: the change to niri (layout, IPC, actions, tests)
 - `scratchpad-v1-floating.patch`: the earlier floating-windows version, kept for reference
 
-`install.sh` downloads niri's own source itself (via `PKGBUILD`) — no niri checkout is needed
-or included in this repo.
+`install.sh` downloads niri's own source itself (via `PKGBUILD`); no niri checkout is needed or
+included in this repo.
+
+## License
+
+[GPL-3.0-or-later](LICENSE), the same license as niri. niri's code is copyright Ivan Molodetskikh
+and the niri contributors; the changes in this repository are copyright 2026 Manish Sharma.

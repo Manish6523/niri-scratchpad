@@ -4,18 +4,18 @@ about: Something in the hidden workspace does not work as described
 labels: bug
 ---
 
-**What happened**
+### What happened
 
-**What you expected**
+### What you expected
 
-**Steps to reproduce**
+### Steps to reproduce
 
 1.
 2.
 
 **Does it also happen on Arch's official niri?** (yes / no / not tested)
 
-**System**
+### System
 
 - `niri --version`:
 - `pacman -Q niri-scratchpad`:
