@@ -6,7 +6,11 @@
 
 ## Demonstration
 
-**[▶ Watch the demo video (MP4, 55 s, 1280×720)](https://github.com/Manish6523/niri-scratchpad/releases/download/v0.1.0/niri-scratchpad-demo-compressed.mp4)**
+**[▶ Watch the demo video](https://github.com/Manish6523/niri-scratchpad/releases/download/v0.1.0/niri-scratchpad-demo-compressed.mp4)**
+
+
+https://github.com/user-attachments/assets/61d8f91f-f6f7-45f5-89bb-62a94323a7a7
+
 
 A screen recording of niri v26.04 with this patch, using the hidden workspace with terminals. The
 video is attached to the [v0.1.0 release](https://github.com/Manish6523/niri-scratchpad/releases/tag/v0.1.0).
