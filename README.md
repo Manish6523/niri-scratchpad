@@ -158,12 +158,25 @@ Not merged into niri. The upstream feature request is
 [niri-wm/niri#845](https://github.com/niri-wm/niri/issues/845). A different approach
 (configurable hidden workspaces) is in an open draft pull request,
 [niri-wm/niri#2997](https://github.com/niri-wm/niri/pull/2997). This patch has not been submitted
-upstream.
+upstream; see [AI assistance](#ai-assistance) for why it cannot be submitted as it is.
+
+## AI assistance
+
+The project was conceived and directed by Manish Sharma, who defined the requirements and guided
+the development. The scratchpad implementation (`scratchpad.patch`, including its tests), the
+earlier floating-window design and the installer were generated with an AI coding agent. The
+release documentation (this README, `AUTHORS.md`, `CHANGELOG.md`, `CONTRIBUTING.md`, the GitHub
+templates and the license notices) was written with Claude (Anthropic) as a coding agent.
+
+niri's [contribution policy](https://github.com/niri-wm/niri/blob/main/CONTRIBUTING.md) does not
+accept LLM-written code, tests or pull request text, so this patch cannot be submitted to niri as
+it is.
 
 ## Authors and acknowledgements
 
 The compositor-level scratchpad implementation in this repository was developed by Manish Sharma
-([@Manish6523](https://github.com/Manish6523)) in December 2026.
+([@Manish6523](https://github.com/Manish6523)) in December 2026, with an AI coding agent (see
+[AI assistance](#ai-assistance)).
 
 The project is based on upstream [niri](https://github.com/niri-wm/niri), created by Ivan
 Molodetskikh ([@YaLTeR](https://github.com/YaLTeR)), and builds upon the work of its contributors.
