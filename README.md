@@ -149,8 +149,12 @@ niri msg action move-window-to-scratchpad --id 42    # window by id (from `niri 
   randomized (proptest) layout operations
 - two existing niri tests updated for the extra workspace each monitor now has
 
+Result on 2026-12-18, niri v26.04 + `scratchpad.patch`, Arch Linux, rustc 1.100.1,
+`cargo test --all --exclude niri-visual-tests --locked`: **225 passed, 0 failed, 0 ignored**
+(niri 203, including all eight scratchpad tests; niri-config 19; niri-ipc 2; doc tests 1). The
+visual tests were not run, and passing tests do not replace testing by hand.
+
 To run niri's whole test suite, including these, while building: `bash install.sh --run-tests`.
-No test results are published in this repository.
 
 ## Upstream status
 
