@@ -8,7 +8,7 @@
 pkgname=niri-scratchpad
 _pkgname=niri
 pkgver=26.04
-pkgrel=4
+pkgrel=5
 pkgdesc="A scrollable-tiling Wayland compositor (with a hidden scratchpad workspace)"
 arch=(x86_64)
 url="https://github.com/niri-wm/niri"
