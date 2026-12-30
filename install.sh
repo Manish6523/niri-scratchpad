@@ -35,7 +35,7 @@ while [ $# -gt 0 ]; do
         --uninstall) uninstall=true ;;
         --run-tests) run_tests=true ;;
         --jobs) jobs="${2:?--jobs needs a number}"; shift ;;
-        -h|--help) sed -n '2,17p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,16p' "$0"; exit 0 ;;
         *) echo "Unknown option: $1" >&2; exit 2 ;;
     esac
     shift
@@ -70,19 +70,18 @@ else
 fi
 
 if $uninstall; then
-    if [ -f "$user_kdl" ] && grep -q "$begin" "$user_kdl"; then
-        say "Removing the scratchpad binds"
-        cp -p "$user_kdl" "$user_kdl.niri-scratchpad-backup"
-        printf '%s\n' "$(strip_block "$user_kdl")" > "$user_kdl"
-        echo "Updated $user_kdl"
-    fi
+    # The binds may be in either file (e.g. iNiR's file was created after installing).
+    for f in "$inir_kdl" "$main_kdl"; do
+        if [ -f "$f" ] && grep -q "$begin" "$f"; then
+            say "Removing the scratchpad binds from $f"
+            cp -p "$f" "$f.niri-scratchpad-backup"
+            printf '%s\n' "$(strip_block "$f")" > "$f"
+            echo "Updated $f"
+        fi
+    done
     if pacman -Q niri-scratchpad >/dev/null 2>&1; then
         say "Reinstalling Arch's official niri (confirm removing niri-scratchpad)"
         sudo pacman -S niri
-    fi
-    if pacman -Q niri-scratchpad-debug >/dev/null 2>&1; then
-        say "Removing niri-scratchpad-debug"
-        sudo pacman -R niri-scratchpad-debug
     fi
     niri validate >/dev/null 2>&1 && echo "niri config is valid."
     say "Done. Log out and back in to run the official niri again."
@@ -93,7 +92,10 @@ fi
 conflicts=""
 for f in "$niri_dir/config.kdl" "$niri_dir"/config.d/*.kdl; do
     [ -f "$f" ] || continue
-    hits=$(strip_block "$f" | grep -nE '^[[:space:]]*(Mod|Super)\+(Alt\+)?X[[:space:]{]' || true)
+    # Any order and case of Mod/Super/Win (+ optional Alt) with X, e.g. Mod+x or Alt+Super+X.
+    hits=$(strip_block "$f" \
+        | grep -niE '^[[:space:]]*((mod|super|win|alt)\+)+x[[:space:]{]' \
+        | grep -iE '(mod|super|win)\+' || true)
     [ -n "$hits" ] && conflicts+="$f:"$'\n'"$hits"$'\n'
 done
 [ -z "$conflicts" ] || die "Super+X or Super+Alt+X is already bound. Nothing was changed:"$'\n'"$conflicts"
