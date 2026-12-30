@@ -1,6 +1,6 @@
 # niri-scratchpad: a hidden scratch workspace for niri
 
-> **Status: experimental (v0.1.0, pre-release).** This is an independent patch for
+> **Status: experimental (v0.1.1, pre-release).** This is an independent patch for
 > [niri](https://github.com/niri-wm/niri) v26.04. It is **not** part of official niri and has not
 > been merged upstream.
 
@@ -48,12 +48,13 @@ It stays hidden the rest of the time:
 - bars (iNiR, or anything using niri IPC or the `ext-workspace` protocol) show only your own
   workspaces; while the hidden workspace is open, they keep highlighting the one underneath
 - Super+1/2/3, Super+Up/Down, gestures and the overview never land on it; using them closes it first
-- `niri msg workspaces` doesn't list it; its apps are listed with no workspace while it's open,
-  and not at all while it's closed (the same goes for the Alt+Tab window switcher)
+- `niri msg workspaces` doesn't list it. Its apps are still listed by `niri msg windows` and in
+  taskbars, with no workspace, so they never look closed to bars and scripts
+- the Alt+Tab window switcher leaves its apps out while it's closed
 
 ## Architecture
 
-All changes are in `scratchpad.patch` (10 files of niri):
+All changes are in `scratchpad.patch` (11 files of niri):
 
 - **Layout** (`src/layout/monitor.rs`, `mod.rs`, `workspace.rs`): every monitor gets one extra
   `Workspace` flagged `is_special`, always kept last, after niri's usual empty workspace. Opening
@@ -67,6 +68,8 @@ All changes are in `scratchpad.patch` (10 files of niri):
 - **Hiding** (`src/ipc/server.rs`, `src/protocols/ext_workspace.rs`, `src/ui/mru.rs`): the
   special workspace is filtered out of IPC workspace lists and events, the `ext-workspace`
   protocol and the window switcher. "Active workspace" reported to clients is the one underneath.
+  Its windows stay in IPC window lists and taskbars, reported with no workspace. The screen
+  reader (`src/a11y.rs`) announces it as "Scratchpad".
 - **Monitors**: each monitor has its own hidden workspace. When one of several monitors is
   unplugged, its hidden workspace's apps move to another monitor as a regular workspace. When the
   only monitor goes away and comes back, its hidden workspace stays hidden.
@@ -139,27 +142,28 @@ niri msg action move-window-to-scratchpad --id 42    # window by id (from `niri 
 - **Several monitors:** if a monitor is unplugged while another is connected, its hidden apps move
   to the other monitor as a normal workspace, and reconnecting doesn't hide them again.
 - **No IPC state:** nothing in `niri msg` reports whether the hidden workspace is open.
-- The help text of `niri msg action toggle-scratchpad --help` still describes the earlier floating
-  design ("Show all hidden scratchpad windows floating on the focused workspace"); the behaviour
-  is the one described here.
 - Toggling does nothing while a window is being dragged with the mouse.
 
 ## Testing
 
 `scratchpad.patch` adds tests to niri's layout test suite (`src/layout/tests.rs`):
 
-- eight tests for the hidden workspace: it adds no listed workspace; it works like a normal
+- fifteen tests for the hidden workspace: it adds no listed workspace; it works like a normal
   workspace while open; it closes on workspace navigation; windows move to numbered workspaces;
-  sending a window back from inside; the overview and output loss; open/close animation; and
-  focus-follows-mouse keeping it open
+  sending a window back from inside; the overview and output loss; open/close animation;
+  focus-follows-mouse keeping it open; and, added in v0.1.1, one for each fixed bug: dragging
+  inside it, dropping a window from another monitor onto it, opening it during a drag, its
+  windows staying listed, auto-back-and-forth, sending during a switch animation, and plugging
+  in a monitor
 - `ToggleScratchpad`, `MoveWindowToScratchpad` and `FocusWindowWithoutRaising` added to niri's
   randomized (proptest) layout operations
 - two existing niri tests updated for the extra workspace each monitor now has
 
-Result on 2026-12-18, niri v26.04 + `scratchpad.patch`, Arch Linux, rustc 1.100.1,
-`cargo test --all --exclude niri-visual-tests --locked`: **225 passed, 0 failed, 0 ignored**
-(niri 203, including all eight scratchpad tests; niri-config 19; niri-ipc 2; doc tests 1). The
-visual tests were not run, and passing tests do not replace testing by hand.
+Result on 2026-12-30 (v0.1.1), niri v26.04 + `scratchpad.patch`, Arch Linux, rustc 1.100.1,
+`cargo test --all --exclude niri-visual-tests --locked`: **232 passed, 0 failed, 0 ignored**
+(niri 210, including all fifteen scratchpad tests; niri-config 19; niri-ipc 2; doc tests 1).
+Each of the seven new tests was also run without its fix and failed. The visual tests were not
+run, and passing tests do not replace testing by hand.
 
 To run niri's whole test suite, including these, while building: `bash install.sh --run-tests`.
 
